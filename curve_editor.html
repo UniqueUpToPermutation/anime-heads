@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Face shapes</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 13px/1.4 -apple-system, system-ui, sans-serif; color: #222; }
+  body { display: flex; }
+  #side { width: 250px; padding: 12px 14px; box-sizing: border-box; background: #f4f2f0;
+          border-right: 1px solid #ddd; overflow-y: auto; }
+  #side h1 { font-size: 15px; margin: 0 0 10px; }
+  #side h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #777; margin: 16px 0 6px; }
+  .shape { display: flex; align-items: center; gap: 8px; padding: 5px 7px; border-radius: 5px; cursor: pointer; }
+  .shape:hover { background: #e8e4e0; }
+  .shape.on { background: #ddd6cf; font-weight: 600; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; }
+  #tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+  #tabs button { flex: 1; margin: 0; }
+  #tabs button.on { font-weight: 600; background: #ddd6cf; }
+  label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+  button { font: inherit; padding: 3px 9px; margin: 2px 4px 2px 0; }
+  #status { margin-top: 14px; padding: 6px 8px; border-radius: 5px; background: #e6efe6; }
+  #status.error { background: #f6dede; color: #900; }
+  #help p { margin: 4px 0; color: #555; }
+  kbd { font: 11px ui-monospace, monospace; background: #fff; border: 1px solid #ccc; border-radius: 3px; padding: 0 3px; }
+  #wrap { flex: 1; position: relative; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; background: #555; }
+  #coords { position: absolute; right: 8px; bottom: 6px; color: #fff; font: 12px ui-monospace, monospace;
+            text-shadow: 0 0 3px #000; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="side">
+  <h1>Face shapes</h1>
+  <div id="tabs"><button id="tabFront">Front</button><button id="tabSide">Side</button></div>
+  <div id="shapes"></div>
+
+  <h2>Selected curve</h2>
+  <div id="curveInfo">Click a curve to select it.</div>
+
+  <h2>Show</h2>
+  <label><input type="checkbox" id="showFill" checked> filled shapes</label>
+  <label><input type="checkbox" id="showOpening" checked> the mesh (pink)</label>
+  <label><input type="checkbox" id="showDrawing" checked> drawing</label>
+  <button id="resetView">Reset view</button>
+  <button id="undo">Undo</button>
+
+  <div id="status">Loading…</div>
+
+  <h2>How to</h2>
+  <div id="help">
+    <p>Drag a <b>square</b> (a corner where two curves meet, or the end of a line) or a <b>round handle</b>.</p>
+    <p><kbd>Alt</kbd>-drag a handle: its partner across the corner turns with it (smooth corner).</p>
+    <p><b>Double-click</b> a curve: split it in two.</p>
+    <p>Select a corner, <kbd>Delete</kbd>: join its two curves.</p>
+    <p>Scroll: zoom. Drag empty space: pan.</p>
+    <p><kbd>⌘Z</kbd>: undo.</p>
+    <p>Every change is saved to curves.json and shows in the viewer. Pink is the mesh as it is.</p>
+    <p><b>Front</b></p>
+    <p><b>eye</b> is the outline of the eye opening. Its leftmost and rightmost squares are the eye's corners. The mesh's opening is put on it.</p>
+    <p>The lines are cut off where they lie over the eye, so the lash line can simply overlap the eye's outline.</p>
+    <p><b>mouth</b> is the outline of the mouth opening. Edit its right half; the left half mirrors it. Its two squares on the axis are the middle of the lips and stay on the axis; its rightmost square is the corner of the mouth.</p>
+    <p>The pink tick on the axis is where the mesh's nose tip is seen from the front.</p>
+    <p><b>jaw</b> is the outline of the lower face, right half (the left mirrors it): from the side of the face down to the chin, which stays on the axis. It sets how wide the cheeks, jaw and chin are.</p>
+    <p><b>Side</b></p>
+    <p><b>profile</b> is the face's outline from the side, from the forehead to the throat. It sets how far the brow, nose, lips and chin stick out. Its front-most point above the mouth is the tip of the nose, height and all; other heights come from the front.</p>
+    <p>All these place the viewer's controls under them; there, only what the drawing does not say can be changed.</p>
+  </div>
+</div>
+<div id="wrap"><canvas id="c"></canvas><div id="coords"></div></div>
+
+<script>
+"use strict";
+const COLORS = { lash: "#1a1210", crease: "#8a6a60", eyebrow: "#4a3028" };  // filled shapes
+const OUTLINE = { lash: "#ff4040", crease: "#40c0ff", eyebrow: "#ffb020", eye: "#30e080", mouth: "#b070ff",
+                  nose: "#00e0e0", jaw: "#ffe040", profile: "#ffe040" };
+const SYMMETRIC = { mouth: true };  // a closed loop whose second half mirrors the first
+const MIRRORED = { jaw: true };     // an open chain ending on the axis, shown mirrored too
+const VIEW_OF = { profile: "side" };  // all others are over the front drawing
+const HIT = 9;  // screen pixels
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const drawings = { front: new Image(), side: new Image() };
+let axis = 0, sideOrigin = [0, 0], closed = [], points = [], open = [], lines = {}, mesh = {};
+let shown = "front";
+let current = { front: "lash", side: "profile" };
+let views = { front: null, side: null };  // screen = (image - view.xy) * zoom
+let view = { x: 0, y: 0, zoom: 1 };
+let selected = null;                       // { kind: "anchor"|"handle"|"curve"|"point", curve, index, name }
+let drag = null;
+let history = [];
+
+const chains = () => closed.concat(open);
+const isOpen = n => open.includes(n);
+const viewOf = n => VIEW_OF[n] || "front";
+const here = list => list.filter(n => viewOf(n) === shown);
+const cur = () => current[shown];
+
+// --- Data: curves in image pixels of their drawing -------------------------------
+function fromFile(n) {
+  return viewOf(n) === "side" ? ([x, r]) => [x - sideOrigin[0], r - sideOrigin[1]] : ([x, r]) => [x + axis, r];
+}
+function toFile_(n) {
+  return viewOf(n) === "side" ? ([x, r]) => [x + sideOrigin[0], r + sideOrigin[1]] : ([x, r]) => [x - axis, r];
+}
+function toImage(data) {
+  const out = {};
+  for (const n of chains()) out[n] = data[n].map(c => ({ points: c.points.map(fromFile(n)) }));
+  for (const n of points) out[n] = fromFile(n)(data[n]);
+  return out;
+}
+function toFile() {
+  const out = {};
+  for (const n of chains()) out[n] = lines[n].map(c => ({ points: c.points.map(toFile_(n)) }));
+  for (const n of points) out[n] = [0, lines[n][1]];
+  return out;
+}
+function snapshot() { history.push(JSON.stringify(lines)); if (history.length > 200) history.shift(); }
+function undo() {
+  if (!history.length) return;
+  lines = JSON.parse(history.pop()); tidyAll();
+  selected = null; save(); draw(); sidebar();
+}
+
+let saving = Promise.resolve();
+function save() {
+  const body = JSON.stringify(toFile());
+  saving = saving.then(() => fetch("/curves", { method: "POST", headers: { "Content-Type": "application/json" }, body })
+    .then(r => r.json().then(j => status(r.ok ? "Saved to curves.json" : "Not saved: " + j.error, !r.ok)))
+    .catch(() => status("Not saved: the viewer is not running", true)));
+}
+function status(text, error) {
+  const s = document.getElementById("status");
+  s.textContent = text; s.className = error ? "error" : "";
+}
+
+// --- Geometry -------------------------------------------------------------------
+function bez(p, t) {
+  const u = 1 - t;
+  return [0, 1].map(k => u*u*u*p[0][k] + 3*u*u*t*p[1][k] + 3*u*t*t*p[2][k] + t*t*t*p[3][k]);
+}
+function split(p, t) {
+  const lerp = (a, b) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+  const a = lerp(p[0], p[1]), b = lerp(p[1], p[2]), c = lerp(p[2], p[3]);
+  const d = lerp(a, b), e = lerp(b, c), m = lerp(d, e);
+  return [[p[0], a, d, m], [m.slice(), e, c, p[3]]];
+}
+const S = p => [(p[0] - view.x) * view.zoom, (p[1] - view.y) * view.zoom];
+const I = (sx, sy) => [sx / view.zoom + view.x, sy / view.zoom + view.y];
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const flip = ([x, r]) => [2 * axis - x, r];
+
+// Anchor k is the start of curve k (and the end of curve k-1). In an open chain
+// of n curves, anchor n is the end of the last curve.
+function anchorPoint(n, k) {
+  const loop = lines[n];
+  return k < loop.length ? loop[k].points[0] : loop[k - 1].points[3];
+}
+function moveAnchor(n, k, to) {
+  const loop = lines[n], m = loop.length, p = anchorPoint(n, k);
+  const dx = to[0] - p[0], dy = to[1] - p[1], moving = [p];
+  if (k < m) moving.push(loop[k].points[1]);
+  if (k > 0 || !isOpen(n)) moving.push(loop[(k + m - 1) % m].points[2]);
+  for (const q of moving) { q[0] += dx; q[1] += dy; }
+}
+// Each curve ends at the very point the next starts at (closed: round the loop).
+function share(n) {
+  const loop = lines[n], m = loop.length;
+  for (let i = 0; i < (isOpen(n) ? m - 1 : m); i++) loop[i].points[3] = loop[(i + 1) % m].points[0];
+}
+// A symmetric shape: curves 0 .. half-1 run from the axis round the right side
+// back to the axis; the rest is their mirror image, made here from them.
+const half = n => lines[n].length / 2;
+function mirrorShape(n, rightCount = half(n)) {
+  const right = lines[n].slice(0, rightCount);
+  right[0].points[0][0] = axis;
+  right[rightCount - 1].points[3][0] = axis;
+  for (let i = 1; i < rightCount; i++) right[i].points[0][0] = Math.max(axis, right[i].points[0][0]);
+  const left = right.slice().reverse().map(c => ({ points: c.points.slice().reverse().map(flip) }));
+  lines[n] = right.concat(left);
+  share(n);
+}
+function tidy(n) {
+  share(n);
+  if (SYMMETRIC[n]) mirrorShape(n);
+  if (MIRRORED[n]) { const loop = lines[n]; loop[loop.length - 1].points[3][0] = axis; }
+}
+function tidyAll() { for (const n of chains()) tidy(n); }
+function editable(n) {
+  // [curves whose handles can be moved, anchors that can be moved]
+  const all = lines[n].map((c, i) => i);
+  if (SYMMETRIC[n]) { const m = half(n); return [all.slice(0, m), all.slice(0, m + 1)]; }
+  return [all, isOpen(n) ? all.concat([all.length]) : all];
+}
+function pointsOf(n) {
+  // [screen position, kind, curve, index] for a shape
+  const loop = lines[n], [curves, anchors] = editable(n), out = [];
+  for (const i of curves) {
+    out.push([S(loop[i].points[1]), "handle", i, 1]);
+    out.push([S(loop[i].points[2]), "handle", i, 2]);
+  }
+  for (const i of anchors) out.push([S(anchorPoint(n, i)), "anchor", i, 0]);
+  return out;
+}
+function hitPoint(sx, sy) {
+  let best = null, bestD = HIT;
+  for (const n of here(points))
+    if (dist(S(lines[n]), [sx, sy]) < HIT) return { kind: "point", name: n };
+  for (const [p, kind, curve, index] of pointsOf(cur())) {
+    const d = Math.hypot(p[0] - sx, p[1] - sy);
+    if (d < bestD || (d <= bestD + 0.5 && kind === "anchor")) { best = { kind, curve, index }; bestD = d; }
+  }
+  if (best) return best;
+  // Corners of other shapes select that shape.
+  for (const n of here(chains())) {
+    if (n === cur()) continue;
+    for (const i of editable(n)[1])
+      if (dist(S(anchorPoint(n, i)), [sx, sy]) < HIT) { current[shown] = n; return { kind: "anchor", curve: i, index: 0 }; }
+  }
+  return null;
+}
+function hitCurve(sx, sy, shapes) {
+  let best = null, bestD = HIT;
+  for (const n of shapes) lines[n].forEach((c, i) => {
+    for (let s = 0; s <= 100; s++) {
+      const d = dist(S(bez(c.points, s / 100)), [sx, sy]);
+      if (d < bestD) { bestD = d; best = { shape: n, curve: i, t: s / 100 }; }
+    }
+  });
+  return best;
+}
+
+// --- Drawing ----------------------------------------------------------------------
+function resize() {
+  const r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  canvas.width = r.width * dpr; canvas.height = r.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+function resetView() {
+  // Everything that can be edited here, with a margin.
+  const r = canvas.getBoundingClientRect();
+  const all = here(chains()).flatMap(n => lines[n].flatMap(c => c.points)).concat(here(points).map(n => lines[n]));
+  // The front: both halves of the face.
+  const used = all.map(p => p[0]).concat(shown === "front" ? all.map(p => flip(p)[0]) : []);
+  const ys = all.map(p => p[1]);
+  const pad = 6, x0 = Math.min(...used) - pad, x1 = Math.max(...used) + pad;
+  const y0 = Math.min(...ys) - pad, y1 = Math.max(...ys) + pad;
+  view.zoom = Math.min(r.width / (x1 - x0), r.height / (y1 - y0));
+  view.x = (x0 + x1) / 2 - r.width / 2 / view.zoom;
+  view.y = (y0 + y1) / 2 - r.height / 2 / view.zoom;
+  draw();
+}
+function trace(loop, map = p => p, close = true) {
+  const p0 = S(map(loop[0].points[0]));
+  ctx.moveTo(p0[0], p0[1]);
+  for (const c of loop) {
+    const [a, b, d] = [S(map(c.points[1])), S(map(c.points[2])), S(map(c.points[3]))];
+    ctx.bezierCurveTo(a[0], a[1], b[0], b[1], d[0], d[1]);
+  }
+  if (close) ctx.closePath();
+}
+function polyline(pts, close) {
+  ctx.beginPath();
+  pts.forEach((p, i) => { const s = S(p); i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1]); });
+  if (close) ctx.closePath();
+  ctx.strokeStyle = "#ff3cc8"; ctx.lineWidth = 1.5; ctx.stroke();
+}
+function draw() {
+  const r = canvas.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  const drawing = drawings[shown];
+  if (document.getElementById("showDrawing").checked && drawing.complete) {
+    ctx.imageSmoothingEnabled = false;
+    const p = S([0, 0]);
+    ctx.drawImage(drawing, p[0], p[1], drawing.width * view.zoom, drawing.height * view.zoom);
+  }
+  if (!closed.length) return;
+  for (const n of here(chains())) {
+    if (document.getElementById("showFill").checked && COLORS[n]) {
+      ctx.beginPath(); trace(lines[n]); ctx.fillStyle = COLORS[n]; ctx.globalAlpha = 0.55; ctx.fill("nonzero"); ctx.globalAlpha = 1;
+    }
+    lines[n].forEach((c, i) => {
+      ctx.beginPath();
+      const [p0, a, b, d] = c.points.map(S);
+      ctx.moveTo(p0[0], p0[1]); ctx.bezierCurveTo(a[0], a[1], b[0], b[1], d[0], d[1]);
+      const isSel = selected && n === cur() && selected.kind === "curve" && selected.curve === i;
+      ctx.strokeStyle = OUTLINE[n]; ctx.lineWidth = isSel ? 4 : (n === cur() ? 2 : 1.2);
+      ctx.stroke();
+    });
+    if (MIRRORED[n]) {  // the left half
+      ctx.beginPath(); trace(lines[n], flip, false);
+      ctx.setLineDash([5, 4]); ctx.strokeStyle = OUTLINE[n]; ctx.lineWidth = 1.2; ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+  if (document.getElementById("showOpening").checked) {
+    if (shown === "front") {
+      for (const outline of [mesh.eye, mesh.mouth]) if (outline) polyline(outline, true);
+      if (mesh.jaw) { polyline(mesh.jaw, false); polyline(mesh.jaw.map(flip), false); }
+      if (mesh.nose) {
+        const s = S(mesh.nose);
+        ctx.beginPath(); ctx.moveTo(s[0] - 8, s[1]); ctx.lineTo(s[0] + 8, s[1]);
+        ctx.strokeStyle = "#ff3cc8"; ctx.lineWidth = 1.5; ctx.stroke();
+      }
+    } else if (mesh.profile) polyline(mesh.profile, false);
+  }
+  if (shown === "front") {
+    // The axis, and the points on it.
+    const top = S([axis, 0]), bottom = S([axis, drawing.height || 1000]);
+    ctx.beginPath(); ctx.moveTo(top[0], top[1]); ctx.lineTo(bottom[0], bottom[1]);
+    ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]);
+  }
+  for (const n of here(points)) {
+    const s = S(lines[n]), on = selected && selected.kind === "point" && selected.name === n;
+    ctx.beginPath(); ctx.moveTo(s[0], s[1] - 7); ctx.lineTo(s[0] + 7, s[1]); ctx.lineTo(s[0], s[1] + 7); ctx.lineTo(s[0] - 7, s[1]);
+    ctx.closePath(); ctx.fillStyle = on ? "#ffd400" : OUTLINE[n]; ctx.fill(); ctx.strokeStyle = "#000"; ctx.stroke();
+  }
+  // Handles of the current shape.
+  const n = cur(), loop = lines[n], [curves, anchors] = editable(n);
+  ctx.lineWidth = 1;
+  curves.forEach(i => {
+    const [p0, a, b, d] = loop[i].points.map(S);
+    ctx.strokeStyle = "rgba(255,255,255,.8)";
+    ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(a[0], a[1]); ctx.moveTo(d[0], d[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    for (const [p, idx] of [[a, 1], [b, 2]]) {
+      const on = selected && selected.kind === "handle" && selected.curve === i && selected.index === idx;
+      ctx.beginPath(); ctx.arc(p[0], p[1], 4.5, 0, 7);
+      ctx.fillStyle = on ? "#ffd400" : "#fff"; ctx.fill(); ctx.strokeStyle = "#000"; ctx.stroke();
+    }
+  });
+  anchors.forEach(i => {
+    const p = S(anchorPoint(n, i));
+    const on = selected && selected.kind === "anchor" && selected.curve === i;
+    ctx.fillStyle = on ? "#ffd400" : OUTLINE[n];
+    ctx.fillRect(p[0] - 5, p[1] - 5, 10, 10); ctx.strokeStyle = "#000"; ctx.strokeRect(p[0] - 5, p[1] - 5, 10, 10);
+  });
+}
+
+// --- Sidebar ----------------------------------------------------------------------
+function sidebar() {
+  for (const [id, v] of [["tabFront", "front"], ["tabSide", "side"]])
+    document.getElementById(id).className = shown === v ? "on" : "";
+  const box = document.getElementById("shapes");
+  box.innerHTML = "";
+  for (const n of here(chains())) {
+    const d = document.createElement("div");
+    d.className = "shape" + (n === cur() ? " on" : "");
+    const count = SYMMETRIC[n] ? `${half(n)} curves a side` : `${lines[n].length} curves`;
+    d.innerHTML = `<span class="swatch" style="background:${OUTLINE[n]}"></span>${n} <span style="color:#888">(${count})</span>`;
+    d.onclick = () => { current[shown] = n; selected = null; sidebar(); draw(); };
+    box.appendChild(d);
+  }
+  const info = document.getElementById("curveInfo");
+  if (selected && selected.kind === "curve") {
+    info.textContent = `${cur()}, curve ${selected.curve + 1} of ${lines[cur()].length}`;
+  } else if (selected && selected.kind === "point") {
+    info.textContent = `${selected.name}: row ${lines[selected.name][1].toFixed(2)}`;
+  } else info.textContent = "Click a curve to select it.";
+}
+function showView(v) {
+  if (v === shown) return;
+  views[shown] = { ...view };
+  shown = v; selected = null;
+  sidebar();
+  if (views[v]) { view = { ...views[v] }; draw(); } else resetView();
+}
+
+// --- Mouse and keys ---------------------------------------------------------------
+function mouse(e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+canvas.addEventListener("mousedown", e => {
+  const [sx, sy] = mouse(e);
+  const hit = hitPoint(sx, sy);
+  if (hit) {
+    snapshot(); selected = hit; drag = { kind: "point", moved: false, alt: e.altKey }; sidebar(); draw(); return;
+  }
+  const c = hitCurve(sx, sy, [cur(), ...here(chains()).filter(n => n !== cur())]);
+  if (c) { current[shown] = c.shape; selected = { kind: "curve", curve: c.curve }; sidebar(); draw(); return; }
+  selected = null; sidebar();
+  drag = { kind: "pan", from: [sx, sy], view: { ...view } };
+});
+window.addEventListener("mousemove", e => {
+  const [sx, sy] = mouse(e);
+  const p = I(sx, sy);
+  document.getElementById("coords").textContent = shown === "front"
+    ? `x ${(p[0] - axis).toFixed(2)}  row ${p[1].toFixed(2)}`
+    : `x ${(p[0] + sideOrigin[0]).toFixed(2)}  row ${(p[1] + sideOrigin[1]).toFixed(2)}`;
+  if (!drag) return;
+  if (drag.kind === "pan") {
+    view.x = drag.view.x - (sx - drag.from[0]) / view.zoom;
+    view.y = drag.view.y - (sy - drag.from[1]) / view.zoom;
+  } else if (selected.kind === "point") {
+    lines[selected.name][1] = p[1];  // points stay on the axis
+    drag.moved = true; sidebar();
+  } else {
+    const n = cur(), loop = lines[n], m = loop.length;
+    if (selected.kind === "anchor") moveAnchor(n, selected.curve, p);
+    else {
+      const c = loop[selected.curve].points, i = selected.index;
+      c[i][0] = p[0]; c[i][1] = p[1];
+      const k = selected.curve;
+      const hasPartner = !isOpen(n) || (i === 1 ? k > 0 : k < m - 1);
+      if ((e.altKey || drag.alt) && hasPartner) {  // keep the corner smooth: the partner handle turns opposite
+        const [corner, partner] = i === 1 ? [c[0], loop[(k + m - 1) % m].points[2]] : [c[3], loop[(k + 1) % m].points[1]];
+        if (SYMMETRIC[n] && corner[0] === axis) c[i][1] = corner[1];  // smooth across the axis: level
+        else {
+          const len = dist(partner, corner), d = dist(p, corner) || 1;
+          partner[0] = corner[0] - (p[0] - corner[0]) / d * len;
+          partner[1] = corner[1] - (p[1] - corner[1]) / d * len;
+        }
+      } else if ((e.altKey || drag.alt) && MIRRORED[n] && i === 2 && k === m - 1) {
+        c[2][1] = c[3][1];  // smooth across the axis: level
+      }
+    }
+    tidy(n);
+    drag.moved = true;
+  }
+  draw();
+});
+window.addEventListener("mouseup", () => {
+  if (drag && drag.kind === "point") { if (drag.moved) save(); else history.pop(); }
+  drag = null;
+});
+canvas.addEventListener("dblclick", e => {
+  const [sx, sy] = mouse(e);
+  const n = cur(), c = hitCurve(sx, sy, [n]);
+  if (!c || hitPoint(sx, sy)) return;
+  snapshot();
+  const loop = lines[n], m = half(n);
+  if (SYMMETRIC[n] && c.curve >= m) { c.curve = loop.length - 1 - c.curve; c.t = 1 - c.t; }  // its mirror image
+  const [a, b] = split(loop[c.curve].points, c.t);
+  loop.splice(c.curve, 1, { points: a }, { points: b });
+  b[0] = a[3];
+  if (SYMMETRIC[n]) mirrorShape(n, m + 1); else tidy(n);
+  selected = { kind: "anchor", curve: c.curve + 1, index: 0 };
+  save(); sidebar(); draw();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const [sx, sy] = mouse(e), before = I(sx, sy);
+  view.zoom = Math.min(400, Math.max(1, view.zoom * Math.exp(-e.deltaY * 0.002)));
+  view.x = before[0] - sx / view.zoom; view.y = before[1] - sy / view.zoom;
+  draw();
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "z") { e.preventDefault(); undo(); return; }
+  if ((e.key === "Delete" || e.key === "Backspace") && selected && selected.kind === "anchor") {
+    const n = cur(), loop = lines[n], m = loop.length, k = selected.curve, symmetric = SYMMETRIC[n];
+    if (symmetric && (k === 0 || k === half(n))) { status("The middle of the lips stays", true); return; }
+    if (symmetric && half(n) <= 2) { status("Each side needs at least two curves", true); return; }
+    if (isOpen(n) && (k === 0 || k === m)) { status("The ends of a line stay", true); return; }
+    if (m <= (isOpen(n) ? 1 : 2)) { status("A shape needs more curves", true); return; }
+    snapshot();
+    const prev = loop[(k + m - 1) % m], next = loop[k];
+    prev.points = [prev.points[0], prev.points[1], next.points[2], next.points[3]];
+    loop.splice(k, 1);
+    if (symmetric) mirrorShape(n, (m - 2) / 2); else tidy(n);
+    selected = null; save(); sidebar(); draw();
+  }
+});
+for (const id of ["showFill", "showOpening", "showDrawing"]) document.getElementById(id).onchange = draw;
+document.getElementById("resetView").onclick = resetView;
+document.getElementById("undo").onclick = undo;
+document.getElementById("tabFront").onclick = () => showView("front");
+document.getElementById("tabSide").onclick = () => showView("side");
+window.addEventListener("resize", resize);
+
+// --- Start --------------------------------------------------------------------------
+async function pollMesh() {
+  try {
+    const data = await (await fetch("/mesh")).json();
+    const front = ([x, r]) => [x + axis, r], side = ([x, r]) => [x - sideOrigin[0], r - sideOrigin[1]];
+    mesh = { eye: data.eye && data.eye.map(front), mouth: data.mouth && data.mouth.map(front),
+             jaw: data.jaw && data.jaw.map(front), nose: data.nose && front(data.nose),
+             profile: data.profile && data.profile.map(side) };
+    draw();
+  } catch (e) { /* the viewer is closed */ }
+}
+async function start() {
+  const data = await (await fetch("/curves")).json();
+  axis = data.axis; sideOrigin = data.side_origin;
+  closed = data.names; points = data.points; open = data.open;
+  lines = toImage(data.lines);
+  tidyAll();
+  let loaded = 0;
+  for (const v of ["front", "side"]) {
+    drawings[v].onload = () => { if (++loaded === 2) { resize(); resetView(); } };
+    drawings[v].src = "/drawing.png?view=" + v;
+  }
+  status("Loaded curves.json");
+  sidebar();
+  await pollMesh();
+  setInterval(pollMesh, 700);
+}
+start();
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+imgui.ini
+.polyscope.ini
+.DS_Store

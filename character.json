@@ -1,0 +1,246 @@
+{
+  "head_sphere": {
+    "x": 479.0,
+    "row": 105.0,
+    "radius": 77.0
+  },
+  "smoothing": 0.2,
+  "eyes": {
+    "look_right": 0.0,
+    "look_up": 0.0,
+    "iris_size": 1.0
+  },
+  "controls": {
+    "brow": {
+      "position": [
+        0.0,
+        -0.013,
+        1.013
+      ]
+    },
+    "nose bridge": {
+      "position": [
+        0.0,
+        -0.4286,
+        1.0584
+      ]
+    },
+    "nose tip": {
+      "position": [
+        0.0,
+        -0.6364,
+        1.2532
+      ]
+    },
+    "nose base": {
+      "position": [
+        0.0,
+        -0.8247,
+        1.1364
+      ]
+    },
+    "upper lip": {
+      "position": [
+        0.0,
+        -0.8961,
+        1.1429
+      ]
+    },
+    "mouth top": {
+      "position": [
+        0.0,
+        -0.9506,
+        1.0714
+      ]
+    },
+    "mouth bottom": {
+      "position": [
+        0.0,
+        -0.9636,
+        1.0584
+      ]
+    },
+    "lower lip": {
+      "position": [
+        0.0,
+        -1.0104,
+        1.0649
+      ]
+    },
+    "chin crease": {
+      "position": [
+        0.0,
+        -1.1234,
+        0.9935
+      ]
+    },
+    "chin": {
+      "position": [
+        0.0,
+        -1.2532,
+        0.9805
+      ]
+    },
+    "chin bottom": {
+      "position": [
+        0.0,
+        -1.3416,
+        0.8442
+      ]
+    },
+    "throat": {
+      "position": [
+        0.0,
+        -1.2857,
+        0.4935
+      ]
+    },
+    "eye above": {
+      "position": [
+        0.4459,
+        -0.109,
+        0.9351
+      ]
+    },
+    "temple": {
+      "position": [
+        0.7869,
+        -0.332,
+        0.5455
+      ]
+    },
+    "lid inner corner": {
+      "position": [
+        0.2557,
+        -0.3189,
+        0.8831
+      ]
+    },
+    "lid upper inner": {
+      "position": [
+        0.341,
+        -0.2815,
+        0.8636
+      ]
+    },
+    "lid top": {
+      "position": [
+        0.4459,
+        -0.278,
+        0.8247
+      ]
+    },
+    "lid upper outer": {
+      "position": [
+        0.5639,
+        -0.2895,
+        0.7532
+      ]
+    },
+    "lid outer corner": {
+      "position": [
+        0.6465,
+        -0.3044,
+        0.6364
+      ]
+    },
+    "lid lower outer": {
+      "position": [
+        0.5639,
+        -0.4212,
+        0.7273
+      ]
+    },
+    "lid bottom": {
+      "position": [
+        0.459,
+        -0.4448,
+        0.8052
+      ]
+    },
+    "lid lower inner": {
+      "position": [
+        0.3475,
+        -0.4303,
+        0.8442
+      ]
+    },
+    "nose side": {
+      "position": [
+        0.1443,
+        -0.6753,
+        1.0584
+      ]
+    },
+    "nostril": {
+      "position": [
+        0.118,
+        -0.8052,
+        1.0844
+      ]
+    },
+    "cheek": {
+      "position": [
+        0.4328,
+        -0.6494,
+        0.9481
+      ]
+    },
+    "mouth top side": {
+      "position": [
+        0.0944,
+        -0.9532,
+        1.0494
+      ]
+    },
+    "mouth corner": {
+      "position": [
+        0.1639,
+        -0.9636,
+        1.0286
+      ]
+    },
+    "mouth bottom side": {
+      "position": [
+        0.0944,
+        -0.9662,
+        1.039
+      ]
+    },
+    "lower cheek": {
+      "position": [
+        0.4065,
+        -0.8961,
+        0.8831
+      ]
+    },
+    "chin side": {
+      "position": [
+        0.1574,
+        -1.2922,
+        0.8831
+      ]
+    },
+    "jaw front": {
+      "position": [
+        0.3016,
+        -1.1753,
+        0.7532
+      ]
+    },
+    "jaw side": {
+      "position": [
+        0.5639,
+        -0.8701,
+        0.6234
+      ]
+    },
+    "jaw corner": {
+      "position": [
+        0.6033,
+        -0.9091,
+        0.1169
+      ]
+    }
+  }
+}

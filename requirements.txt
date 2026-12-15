@@ -1,0 +1,6 @@
+numpy
+pillow
+scipy
+# 2.6.1 fails to import on Python 3.9 (the macOS system Python)
+polyscope==2.5.0; python_version < "3.10"
+polyscope>=2.5.0; python_version >= "3.10"
