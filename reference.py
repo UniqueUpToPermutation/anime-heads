@@ -3,7 +3,7 @@
 World frame: +X is screen-right in the front view, +Y is up, +Z is where the
 face points. The origin is the centre of the head and 1 unit is its radius.
 
-All landmark numbers are pixels in reference-crop.png.
+All landmark numbers are pixels in references/reference-crop.png.
 """
 import json
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-IMAGE_PATH = Path(__file__).parent / "reference-crop.png"
+IMAGE_PATH = Path(__file__).parent / "references" / "reference-crop.png"
 FRONT_CROP = (0, 0, 237, 288)  # left, top, right, bottom
 SIDE_CROP = (355, 0, 592, 288)
 
@@ -37,7 +37,7 @@ IRIS = (32.5, 135.0, 8.7)
 # the profile, from the forehead down to the throat. Each shape is a chain of
 # cubic Bezier curves, each curve starting where the one before it ends; all
 # but the profile are closed loops. Front control points are (distance from
-# FRONT_AXIS, row); side ones are (x, row) in reference-crop.png. The eye's
+# FRONT_AXIS, row); side ones are (x, row) in references/reference-crop.png. The eye's
 # corners are the leftmost and rightmost points where its curves meet. The
 # lines are cut off where they lie over the eye opening.
 LINES_PATH = Path(__file__).parent / "curves.json"
