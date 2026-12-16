@@ -6,6 +6,9 @@
 Each model is split into its parts (one per object and material, e.g. the head,
 the eyes, the hair), so parts can be hidden. In the panel: which models are
 shown, side by side or on top of each other, the head only, and the mesh edges.
+
+`Overlay` shows one of them in the face viewer (main.py, "Reference model"),
+scaled and moved so that the top of its skull lies on our head sphere.
 """
 import argparse
 import re
@@ -181,3 +184,93 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# --- In the face viewer (main.py) -------------------------------------------------
+
+def fit_sphere(points):
+    """Least-squares sphere through the points, as (centre, radius)."""
+    a = np.c_[2 * points, np.ones(len(points))]
+    solution = np.linalg.lstsq(a, (points ** 2).sum(axis=1), rcond=None)[0]
+    center = solution[:3]
+    return center, np.sqrt(solution[3] + np.dot(center, center))
+
+
+def skull(parts):
+    """The sphere of the top of the skull: fitted to the head's skin above the eyes."""
+    skin = np.vstack([v for (_, m), v in parts.items() if "head" in m.lower()])
+    eyes = [v for (_, m), v in parts.items() if "eye" in m.lower()]
+    top = np.vstack(eyes)[:, 1].max() if eyes else np.median(skin[:, 1])
+    return fit_sphere(skin[skin[:, 1] > top])
+
+
+class Overlay:
+    """A reference model in the face viewer, its skull on our head sphere
+    (radius 1 at the origin), with sliders to fit it better by eye."""
+
+    def __init__(self, name=None):
+        self.paths = sorted(REFERENCES.rglob("*.obj"), key=sort_key)
+        self.names = ["none"] + [label(p) for p in self.paths]
+        self.choice = self.names.index(name) if name in self.names else 0
+        self.head_only = True
+        self.hair = False
+        self.opacity = 0.5
+        self.scale, self.up, self.forward = 1.0, 0.0, 0.0
+        self.offset = np.zeros(3)  # moves it away from the head, e.g. beside it in the 3D view
+        self.parts, self.meshes, self.fit = {}, {}, None
+        self.load()
+
+    def load(self):
+        for mesh in self.meshes.values():
+            ps.remove_surface_mesh(mesh.get_name())
+        self.meshes = {}
+        if self.choice == 0:
+            return
+        path = self.paths[self.choice - 1]
+        parts = read_obj(path)
+        self.parts = {k: v for k, (v, _) in parts.items()}
+        self.fit = skull(self.parts)
+        for (obj, material), (vertices, faces) in parts.items():
+            mesh = ps.register_surface_mesh(f"reference model / {obj} / {material}", vertices, faces)
+            mesh.set_color(color_of(material))
+            mesh.set_smooth_shade(True)
+            self.meshes[(obj, material)] = mesh
+        self.update()
+
+    def update(self):
+        center, radius = self.fit
+        s = self.scale / radius
+        transform = np.diag([s, s, s, 1.0])
+        transform[:3, 3] = -center * s + (0, self.up, self.forward) + self.offset
+        for key, mesh in self.meshes.items():
+            shown = not self.head_only or any(w in key[1].lower() for w in HEAD_PARTS)
+            mesh.set_enabled(shown and (self.hair or "hair" not in key[1].lower()))
+            mesh.set_transform(transform)
+            mesh.set_transparency(self.opacity)
+
+    def place(self, offset):
+        self.offset = np.asarray(offset, float)
+        if self.meshes:
+            self.update()
+
+    def ui(self):
+        if not psim.TreeNode("Reference model"):
+            return
+        changed, self.choice = psim.Combo("model", self.choice, self.names)
+        if changed:
+            self.load()
+        if self.meshes:
+            c = [False] * 6
+            c[0], self.head_only = psim.Checkbox("head only", self.head_only)
+            psim.SameLine()
+            c[5], self.hair = psim.Checkbox("hair", self.hair)
+            c[1], self.opacity = psim.SliderFloat("model opacity", self.opacity, 0.1, 1.0)
+            c[2], self.scale = psim.SliderFloat("model scale", self.scale, 0.7, 1.3)
+            c[3], self.up = psim.SliderFloat("model up", self.up, -0.4, 0.4)
+            c[4], self.forward = psim.SliderFloat("model forward", self.forward, -0.4, 0.4)
+            if psim.Button("Fit to skull again"):
+                self.scale, self.up, self.forward = 1.0, 0.0, 0.0
+                c[0] = True
+            if any(c):
+                self.update()
+        psim.TreePop()

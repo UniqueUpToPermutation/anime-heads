@@ -1,10 +1,11 @@
-"""Interactive viewer: shape the head with control points over the drawings.
+"""Interactive viewer: shape the head with control points, next to a reference model.
 
     .venv/bin/python main.py                     open the viewer
     .venv/bin/python main.py --screenshots DIR   save every view and exit
+    .venv/bin/python main.py --model N           show reference model N (see models.py)
 
 Drag a control point with the left mouse button. In every view but 3D it
-moves in the plane of the drawing. The mesh lines even themselves out when you
+moves in the plane of the screen. The mesh lines even themselves out when you
 let go. Edits are kept only when you press Save.
 """
 import argparse
@@ -22,19 +23,24 @@ import eyes
 import features
 import strokes
 from fairing import HeadLayout
-from reference import FRONT_CROP, SIDE_CROP, front_plane, load_crop, load_lines, side_plane
+from models import Overlay
+from reference import load_lines
 from window import bring_to_front
 
 CHARACTER_PATH = Path(__file__).parent / "character.json"
-VIEWS = {  # camera position, target, field of view, drawings shown
-    "Front": ((0.0, -0.3, 6.0), (0.0, -0.3, 0.0), 17, ["Front"]),
-    "Side": ((6.0, -0.3, 0.15), (0.0, -0.3, 0.15), 17, ["Side"]),
-    "Eye front": ((0.45, -0.35, 6.0), (0.45, -0.35, 0.0), 5, ["Front"]),
-    "Eye side": ((6.0, -0.35, 0.75), (0.0, -0.35, 0.75), 5, ["Side"]),
-    "Mouth front": ((0.0, -0.95, 6.0), (0.0, -0.95, 0.0), 4, ["Front"]),
-    "Mouth side": ((6.0, -0.9, 1.0), (0.0, -0.9, 1.0), 4, ["Side"]),
-    "3D": ((4.0, 0.8, 4.5), (0.0, -0.4, 0.0), 45, ["Front", "Side"]),
+DEFAULT_MODEL = "age 16"  # the reference model shown at the start (models.py)
+VIEWS = {  # camera position, target, field of view
+    "Front": ((0.0, -0.3, 6.0), (0.0, -0.3, 0.0), 17),
+    "Side": ((6.0, -0.3, 0.15), (0.0, -0.3, 0.15), 17),
+    "Eye front": ((0.45, -0.35, 6.0), (0.45, -0.35, 0.0), 5),
+    "Eye side": ((6.0, -0.35, 0.75), (0.0, -0.35, 0.75), 5),
+    "Mouth front": ((0.0, -0.95, 6.0), (0.0, -0.95, 0.0), 4),
+    "Mouth side": ((6.0, -0.9, 1.0), (0.0, -0.9, 1.0), 4),
+    "3D": ((2.0, 0.6, 3.9), (-1.5, -0.4, -0.8), 45),
 }
+# In the 3D view the reference model stands beside the head (to its right,
+# screen left) and behind it; in the others it is on the head.
+MODEL_OFFSET_3D = (-3.0, 0.0, -1.6)
 LENGTH_SCALE = 5.0
 GRAB_PIXELS = 12
 HANDLE_RADIUS = 0.022  # in the Front and Side views
@@ -68,28 +74,12 @@ class Viewer:
 
         self.head, self.rig = load_character(path)
         self.follow_drawing()
-        self.planes = {
-            "Front": self.add_plane("front reference", front_plane, FRONT_CROP),
-            "Side": self.add_plane("side reference", side_plane, SIDE_CROP),
-        }
         self.rebuild_mesh()
+        self.model = Overlay(DEFAULT_MODEL)
         ps.set_user_callback(self.ui)
         self.look("3D")
 
     # --- Scene ---------------------------------------------------------------
-
-    def add_plane(self, name, corners, crop):
-        plane = ps.register_surface_mesh(name, corners(self.head), np.array([[0, 1, 2, 3]]))
-        plane.set_material("flat")
-        uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float)
-        plane.add_parameterization_quantity("uv", uv, defined_on="vertices")
-        plane.add_color_quantity("drawing", load_crop(crop), defined_on="texture",
-                                 param_name="uv", enabled=True)
-        return plane
-
-    def update_planes(self):
-        self.planes["Front"].update_vertex_positions(front_plane(self.head))
-        self.planes["Side"].update_vertex_positions(side_plane(self.head))
 
     def rebuild_mesh(self):
         """Needed when the mesh density changes."""
@@ -263,13 +253,13 @@ class Viewer:
             self.mesh.add_color_quantity("skin", self.skin_colors, defined_on="faces", enabled=True)
 
     def look(self, view):
-        camera, target, fov, drawings = VIEWS[view]
+        camera, target, fov = VIEWS[view]
         self.orthographic = view != "3D"
         ps.set_view_projection_mode("orthographic" if self.orthographic else "perspective")
         ps.set_vertical_fov_degrees(fov)  # also sets the ortho zoom
         ps.look_at(camera, target)
-        for name, plane in self.planes.items():
-            plane.set_enabled(name in drawings)
+        if hasattr(self, "model"):
+            self.model.place(MODEL_OFFSET_3D if view == "3D" else (0, 0, 0))
         # Keep the handles the same size on screen in the close-ups.
         self.handle_radius = HANDLE_RADIUS * min(fov / VIEWS["Front"][2], 1)
         ps.get_point_cloud("controls").set_radius(self.handle_radius, relative=False)
@@ -383,10 +373,11 @@ class Viewer:
             cr, h.radius = imgui.SliderFloat("head radius", h.radius, 50, 110)
             if cx or cy or cr:
                 self.unsaved = True
-                self.update_planes()
                 self.update_shape()  # the iris is placed from the drawing
                 self.unsettled = True  # and so are the crease and eyebrow
             imgui.TreePop()
+
+        self.model.ui()
 
         if imgui.Button("Edit curves"):
             webbrowser.open(self.editor.url)
@@ -411,7 +402,6 @@ class Viewer:
             self.lines = load_lines()
             self.unsaved = False
             self.follow_drawing()
-            self.update_planes()
             self.settle()
         imgui.SameLine()
         imgui.Text("unsaved changes" if self.unsaved else "saved")
@@ -452,9 +442,14 @@ def main():
     parser.add_argument("--density", type=int, default=1, choices=(1, 2),
                         help="mesh density; 2 splits every quad in four")
     parser.add_argument("--screenshots", type=Path, metavar="DIR")
+    parser.add_argument("--model", type=int, default=None, metavar="N",
+                        help="show reference model N instead (1 = the first in the panel's list, 0 = none)")
     args = parser.parse_args()
 
     viewer = Viewer(args.character, args.density)
+    if args.model is not None:
+        viewer.model.choice = args.model
+        viewer.model.load()
     if args.screenshots is None:
         bring_to_front()
         ps.show()
