@@ -186,93 +186,6 @@ if __name__ == "__main__":
     main()
 
 
-# --- Pictures for the curve editor ------------------------------------------------
-
-PICTURE_SCALE = 4  # picture pixels per drawing pixel
-EDGE_COLOR = (0.25, 0.22, 0.22)
-BACKGROUND = (0.93, 0.93, 0.93)
-
-
-def to_pixels(world, view, head, scale):
-    """World points -> (u, v, nearness) in picture pixels of the curve
-    editor's front or side image (the crops of reference-crop.png)."""
-    from reference import FRONT_AXIS, FRONT_CROP, ROW_OFFSET, ROW_SCALE, SIDE_CROP
-    x, y, z = world[:, 0], world[:, 1], world[:, 2]
-    if view == "front":
-        r = head.radius * ROW_SCALE
-        column, row = FRONT_AXIS + x * r, ROW_SCALE * head.row + ROW_OFFSET - y * r
-        origin, near = FRONT_CROP, z
-    else:  # seen from the right of the screen (+x): the face looks left
-        column, row = head.x - z * head.radius, head.row - y * head.radius
-        origin, near = SIDE_CROP, x
-    return (column - origin[0]) * scale, (row - origin[1]) * scale, near
-
-
-def render(parts, view, head, scale, edges):
-    """A shaded picture (rows, columns, RGB) of the parts, with a depth buffer;
-    the mesh edges drawn on it if `edges`."""
-    from reference import FRONT_CROP
-    width, height = (FRONT_CROP[2] - FRONT_CROP[0]) * scale, (FRONT_CROP[3] - FRONT_CROP[1]) * scale
-    image = np.tile(np.array(BACKGROUND), (height, width, 1))
-    depth = np.full((height, width), -np.inf)
-    toward = np.array([0, 0, 1.0]) if view == "front" else np.array([1.0, 0, 0])
-    projected = []
-    for world, faces, color in parts:
-        u, v, near = to_pixels(world, view, head, scale)
-        projected.append((u, v, near))
-        tris = np.array([[f[0], f[i], f[i + 1]] for f in faces for i in range(1, len(f) - 1)])
-        a, b, c = (world[tris[:, k]] for k in range(3))
-        normal = np.cross(b - a, c - a)
-        normal /= np.linalg.norm(normal, axis=1, keepdims=True) + 1e-12
-        light = 0.35 + 0.65 * np.abs(np.einsum("nk,k->n", normal, toward))  # not @: false warnings on macOS
-        for tri, shade in zip(tris, light):
-            tu, tv, tn = u[tri], v[tri], near[tri]
-            x0, x1 = max(int(np.floor(tu.min())), 0), min(int(np.ceil(tu.max())), width - 1)
-            y0, y1 = max(int(np.floor(tv.min())), 0), min(int(np.ceil(tv.max())), height - 1)
-            if x0 > x1 or y0 > y1:
-                continue
-            px, py = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
-            d = (tv[1] - tv[2]) * (tu[0] - tu[2]) + (tu[2] - tu[1]) * (tv[0] - tv[2])
-            if abs(d) < 1e-12:
-                continue
-            w0 = ((tv[1] - tv[2]) * (px - tu[2]) + (tu[2] - tu[1]) * (py - tv[2])) / d
-            w1 = ((tv[2] - tv[0]) * (px - tu[2]) + (tu[0] - tu[2]) * (py - tv[2])) / d
-            w2 = 1 - w0 - w1
-            inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
-            z = w0 * tn[0] + w1 * tn[1] + w2 * tn[2]
-            box = depth[y0:y1 + 1, x0:x1 + 1]
-            closer = inside & (z > box)
-            box[closer] = z[closer]
-            image[y0:y1 + 1, x0:x1 + 1][closer] = np.array(color) * shade
-    if edges:
-        tolerance = 0.01  # world units: an edge on the visible surface is drawn
-        for (world, faces, _), (u, v, near) in zip(parts, projected):
-            pairs = {tuple(sorted((f[i], f[(i + 1) % len(f)]))) for f in faces for i in range(len(f))}
-            pairs = np.array(list(pairs))
-            length = np.hypot(u[pairs[:, 1]] - u[pairs[:, 0]], v[pairs[:, 1]] - v[pairs[:, 0]])
-            steps = int(np.clip(length.max() * 2, 2, 200))
-            t = np.linspace(0, 1, steps)[None]
-            su = u[pairs[:, 0], None] + (u[pairs[:, 1]] - u[pairs[:, 0]])[:, None] * t
-            sv = v[pairs[:, 0], None] + (v[pairs[:, 1]] - v[pairs[:, 0]])[:, None] * t
-            sn = near[pairs[:, 0], None] + (near[pairs[:, 1]] - near[pairs[:, 0]])[:, None] * t
-            ix, iy = np.floor(su).astype(int).ravel(), np.floor(sv).astype(int).ravel()
-            ok = (ix >= 0) & (ix < width) & (iy >= 0) & (iy < height)
-            ix, iy, sn = ix[ok], iy[ok], sn.ravel()[ok]
-            seen = sn >= depth[iy, ix] - tolerance
-            image[iy[seen], ix[seen]] = EDGE_COLOR
-    return image
-
-
-def png(image):
-    from io import BytesIO
-    from PIL import Image
-    buffer = BytesIO()
-    Image.fromarray((np.clip(image, 0, 1) * 255).astype(np.uint8)).save(buffer, "PNG")
-    return buffer.getvalue()
-
-
-# --- In the face viewer (main.py) -------------------------------------------------
-
 def fit_sphere(points):
     """Least-squares sphere through the points, as (centre, radius)."""
     a = np.c_[2 * points, np.ones(len(points))]
@@ -307,14 +220,12 @@ class Overlay:
         self.scale, self.up, self.forward = 1.0, 0.0, 0.0
         self.offset = np.zeros(3)  # moves it away from the head, e.g. beside it in the 3D view
         self.parts, self.faces, self.meshes, self.fit = {}, {}, {}, None
-        self.changed = True  # since the pictures for the curve editor were made
         self.load()
 
     def load(self):
         for mesh in self.meshes.values():
             ps.remove_surface_mesh(mesh.get_name())
         self.meshes = {}
-        self.changed = True
         if self.choice == 0:
             return
         path = self.paths[self.choice - 1]
@@ -329,12 +240,11 @@ class Overlay:
             self.meshes[(obj, material)] = mesh
         self.update()
 
-    def update(self, moved_aside=False):
+    def update(self):
         center, radius = self.fit
         s = self.scale / radius
         transform = np.diag([s, s, s, 1.0])
         transform[:3, 3] = -center * s + (0, self.up, self.forward) + self.offset
-        self.changed |= not moved_aside  # moving it aside does not change the pictures
         for key, mesh in self.meshes.items():
             shown = not self.head_only or any(w in key[1].lower() for w in HEAD_PARTS)
             mesh.set_enabled(shown and (self.hair or "hair" not in key[1].lower()))
@@ -343,30 +253,10 @@ class Overlay:
             mesh.set_transparency(min(self.opacity, ON_HEAD_OPACITY) if on_head else self.opacity)
             mesh.set_edge_width(1.0 if self.edges else 0.0)
 
-    def shown_parts(self):
-        """(world vertices, faces, color) of each part shown, on the head
-        (without the offset of the 3D view)."""
-        center, radius = self.fit
-        s = self.scale / radius
-        out = []
-        for key, mesh in self.meshes.items():
-            if mesh.is_enabled():
-                world = (self.parts[key] - center) * s + (0, self.up, self.forward)
-                out.append((world, self.faces[key], color_of(key[1])))
-        return out
-
-    def pictures(self, head, scale=PICTURE_SCALE):
-        """Front and side pictures of the model as the curve editor shows the
-        drawings: same pixels (times `scale`), as PNG bytes; None if no model."""
-        if not self.meshes:
-            return None
-        parts = self.shown_parts()
-        return {view: png(render(parts, view, head, scale, self.edges)) for view in ("front", "side")}
-
     def place(self, offset):
         self.offset = np.asarray(offset, float)
         if self.meshes:
-            self.update(moved_aside=True)
+            self.update()
 
     def ui(self):
         if not psim.TreeNode("Reference model"):

@@ -22,3 +22,8 @@ The first run samples the model, which takes a while, and caches the samples in
 | `gauss_plot.py` | Draws a Gaussian fit: `gauss_plot.py polar 6` draws the polar fit with 6 bumps. Run `gauss_fit.py` first. |
 
 Distances are in px of the reference drawing (the head radius is about 77 px).
+
+**Note:** `eye_skin.py` places the skin in the old drawing's frame, using the
+control-point rig's files (`reference.py`, `controls.py`, `character.json`).
+Those were removed after commit d4d2be6; check that commit out to run these
+scripts again.
