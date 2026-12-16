@@ -3,8 +3,11 @@ loops, nothing fitted or smoothed.
 
   nose to brow, brow to back of head, nose to top lip, bottom lip to chin,
   chin to neck    -- pieces of the centre line (the profile)
-  chin to ear     -- the jaw: the edge loop leaving the chin sideways
-  round the ear   -- the whole loop crossing the jaw's end, round the ear
+  jaw             -- the edge loop leaving the chin sideways, along the jaw until it
+                     stops at the jaw corner; from there, the loop up the back of
+                     the jaw to the loop round the ear
+  round the ear   -- the whole loop round the ear, through the end of the loop
+                     one below the jaw (from the chin's lowest point)
   across the back of the head -- the loop between the five-edge vertices
                      behind the ears
   across the back top -- one loop back from the one from the crown to them
@@ -52,11 +55,11 @@ MODEL = ROOT / "references/AnimeMaleBaseMeshAge_16/AnimeMaleBaseMeshAge_16.obj"
 EYEBALL = "eye"
 LANDMARKS = {}       # e.g. {"brow": 1027} to override one
 FLAT = 15.0  # degrees a step: where the surface round the eye has flattened out
-SIDES = ("chin to ear", "round the ear", "brow to eye", "nose to eye", "above the eye", "eye", "eye, outer")  # found on the right, mirrored
+SIDES = ("jaw", "round the ear", "brow to eye", "nose to eye", "above the eye", "eye", "eye, outer")  # found on the right, mirrored
 COLOURS = {
     "nose to brow": (0.85, 0.2, 0.2), "brow to back of head": (0.95, 0.55, 0.1),
     "nose to top lip": (0.2, 0.6, 0.25), "bottom lip to chin": (0.15, 0.45, 0.85),
-    "chin to neck": (0.55, 0.3, 0.8), "chin to ear": (0.9, 0.2, 0.65), "round the ear": (0.95, 0.8, 0.1), "over the head": (0.6, 0.6, 0.6), "across the back of the head": (0.4, 0.4, 0.75), "across the back top": (0.55, 0.55, 0.9), "round the lips": (0.75, 0.1, 0.25), "lips, through the top lip": (0.95, 0.45, 0.55),
+    "chin to neck": (0.55, 0.3, 0.8), "jaw": (0.9, 0.2, 0.65), "round the ear": (0.95, 0.8, 0.1), "over the head": (0.6, 0.6, 0.6), "across the back of the head": (0.4, 0.4, 0.75), "across the back top": (0.55, 0.55, 0.9), "round the lips": (0.75, 0.1, 0.25), "lips, through the top lip": (0.95, 0.45, 0.55),
     "lips, through the bottom lip": (0.55, 0.15, 0.45), "brow to eye": (0.45, 0.3, 0.15), "across the nose tip": (0.3, 0.8, 0.3), "nose to eye": (0.2, 0.55, 0.2),
     "round the mouth": (0.85, 0.55, 0.3), "eye": (0.1, 0.75, 0.8), "eye, outer": (0.1, 0.45, 0.55), "round the eyes": (1.0, 0.45, 0.0), "above the eye": (0.8, 0.6, 0.1), "neck": (0.25, 0.7, 0.3),
 }
@@ -258,7 +261,11 @@ def find_landmarks(skin, line):
     k = np.arange(len(line))
     # The nose tip mark sits one vertex above the furthest-forward point.
     marks["nose tip"] = line[line.index(marks["nose tip"]) - 1]
-    marks["chin"] = pick(k > line.index(marks["bottom lip"]), -y)  # the lowest point
+    # The chin: one vertex up the face from the lowest point. The jaw line
+    # starts at the chin; the loop round the ear is found from the lowest point.
+    marks["chin bottom"] = pick(k > line.index(marks["bottom lip"]), -y)
+    marks["chin"] = line[line.index(marks["chin bottom"]) - 1]
+    marks["jaw start"] = marks["chin"]
     marks.update(LANDMARKS)
     return marks, eye_loop
 
@@ -272,16 +279,30 @@ def build():
         i, j = line.index(marks[a]), line.index(marks[b])
         return line[min(i, j): max(i, j) + 1][:: 1 if i <= j else -1]
 
+    def sideways(start):
+        """The edge loop leaving a centre-line vertex to the right."""
+        side = [n for n in skin.adj[start] if skin.V[n, 0] > 1e-4]
+        return max((skin.loop(start, n) for n in side), key=len)
+
     # The jaw: the edge loop that leaves the chin sideways (to the right),
-    # along the jaw to one vertex before the loop stops below the ear.
-    side = [n for n in skin.adj[marks["chin"]] if skin.V[n, 0] > 1e-4]
-    jaw = max((skin.loop(marks["chin"], n) for n in side), key=len)[:-1]
-    marks["jaw end"] = jaw[-1]
-    # Round the ear: the whole loop crossing the jaw's end, under the lobe,
-    # behind and over the ear and down in front of it, closed.
-    a, b = [n for n in skin.adj[jaw[-1]] if n != jaw[-2] and n not in skin.loop(jaw[-2], jaw[-1])]
+    # along the jaw until it stops at the jaw corner.
+    jaw = sideways(marks["jaw start"])
+    marks["jaw corner"] = jaw[-1]
+    # Round the ear: the loop one below the jaw (from the chin's lowest point)
+    # runs on under the jaw and up its back to below the ear. The whole loop
+    # crossing it one vertex before it stops goes under the lobe, behind and
+    # over the ear and down in front of it, closed.
+    low = sideways(marks["chin bottom"])[:-1]
+    a, b = [n for n in skin.adj[low[-1]] if n != low[-2] and n not in skin.loop(low[-2], low[-1])]
     behind = a if skin.V[a, 2] < skin.V[b, 2] else b
-    ear = skin.closed_loop(jaw[-1], behind)
+    ear = skin.closed_loop(low[-1], behind)
+    # From the jaw corner, the loop that reaches the loop round the ear soonest
+    # (up the back of the jaw) carries the jaw on to it.
+    runs = [skin.loop(jaw[-1], n) for n in skin.adj[jaw[-1]] if n != jaw[-2]]
+    hits = [(next(k for k, i in enumerate(r) if i in ear), r) for r in runs if set(r) & set(ear)]
+    k, run = min(hits, key=lambda h: h[0])
+    jaw = jaw + run[1: k + 1]
+    marks["jaw end"] = jaw[-1]
     ear = ear + ear[:1]
     # The second eye loop: the first ring round the opening after which the
     # surface turns less than FLAT degrees a step (the lid has rolled over
@@ -397,7 +418,7 @@ def build():
         "nose to top lip": piece("nose tip", "upper lip edge"),
         "bottom lip to chin": piece("lower lip edge", "chin"),
         "chin to neck": piece("chin", "front of neck"),
-        "chin to ear": jaw,
+        "jaw": jaw,
         "round the ear": ear,
         "over the head": over_head,
         "across the back of the head": across_back,

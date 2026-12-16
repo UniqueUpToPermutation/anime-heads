@@ -7,9 +7,9 @@ reference model.
 
 The head is the age 16 reference's mesh layout: the vertices on the feature
 lines (head_lines.py) go where the lines are, and the rest are filled in
-smoothly from the head sphere (head_fill.py). The centre line comes from the
-drawn profile: "Draw profile" opens it in the browser, and the head follows
-every edit. The other lines are still the reference's own.
+smoothly from the head sphere (head_fill.py). The centre line, the outer eye
+loops and the jaw lines come from the drawing: "Drawing" opens it in the browser, and the
+head follows every edit. The other lines are still the reference's own.
 """
 import argparse
 import webbrowser
@@ -21,7 +21,7 @@ import polyscope.imgui as imgui
 
 import head_fill
 import head_lines
-import profile_editor
+import drawing
 from models import COLORS, Overlay
 from window import bring_to_front
 
@@ -45,15 +45,16 @@ FULL_ERROR = 6.0  # px of distance from the reference shown as full colour
 LINE_LIFT = 0.004  # lines are drawn this far above the skin
 
 
-def vertex_normals(V, faces):
-    N = np.zeros_like(V)
-    for f in faces:
-        for k in range(1, len(f) - 1):
-            a, b, c = V[f[0]], V[f[k]], V[f[k + 1]]
-            n = np.cross(b - a, c - a)
-            for i in (f[0], f[k], f[k + 1]):
-                N[i] += n
-    return N / (np.linalg.norm(N, axis=1, keepdims=True) + 1e-12)
+vertex_normals = head_fill.vertex_normals
+# Where each vertex comes from (head_fill.FilledHead.sources), as colours.
+SOURCES = {
+    "drawing": ("from your drawing", (0.85, 0.15, 0.15)),
+    "line": ("from the reference's lines", (0.15, 0.35, 0.85)),
+    "point": ("from the reference (cheek point)", (0.1, 0.65, 0.95)),
+    "lid curve": ("generated: lid curves", (0.9, 0.1, 0.8)),
+    "nose widths": ("generated: from the nose widths", (0.1, 0.75, 0.3)),
+    "fill": ("generated: fill", (0.85, 0.85, 0.8)),
+}
 
 
 class Viewer:
@@ -61,6 +62,8 @@ class Viewer:
         self.opacity = 1.0
         self.show_lines = True
         self.show_error = False
+        self.show_source = False
+        self.settings = head_fill.load_settings()
         self.editor = None
         self.status = ""
 
@@ -95,21 +98,22 @@ class Viewer:
     # --- Scene ---------------------------------------------------------------
 
     def follow_drawing(self, force=False):
-        """Rebuild the head if the drawn profile has changed."""
-        path = profile_editor.PROFILE_PATH
+        """Rebuild the head if the drawing has changed."""
+        path = drawing.DRAWING_PATH
         stamp = path.stat().st_mtime if path.exists() else None
         if stamp == self.drawing_stamp and not force:
             return
         self.drawing_stamp = stamp
         h = self.head
         try:
-            profile = profile_editor.load(h.skin, h.marks)
-            targets = h.targets(profile)
+            targets = h.targets(drawing.load(h.skin, h.lines, h.marks))
         except (ValueError, KeyError) as e:
             self.status = f"drawing not used: {e}"
             return
         self.status = ""
-        self.X = h.build(targets)
+        self.targets = targets
+        self.X = h.build(targets, self.settings["nose"])
+        self.source = h.sources(drawing.load(h.skin, h.lines, h.marks))
         self.update_shape()
 
     def update_shape(self):
@@ -119,6 +123,12 @@ class Viewer:
         error = np.linalg.norm(X - h.skin.V, axis=1) * PX
         self.mesh.add_scalar_quantity("distance from the reference (px)", error, enabled=self.show_error,
                                       cmap="reds", vminmax=(0.0, FULL_ERROR))
+        normals = vertex_normals(X, h.faces)
+        shown = np.flatnonzero(h.keep)
+        dots = ps.register_point_cloud("where vertices come from", X[shown] + normals[shown] * LINE_LIFT)
+        dots.add_color_quantity("source", np.array([SOURCES[k][1] for k in self.source[shown]]), enabled=True)
+        dots.set_radius(0.007, relative=False)
+        dots.set_enabled(self.show_source)
         if not self.show_error:
             self.mesh.add_color_quantity("skin", np.tile(SKIN_COLOR, (len(X), 1)), enabled=True)
         normals = vertex_normals(X, h.faces)
@@ -149,15 +159,31 @@ class Viewer:
         imgui.NewLine()
 
         imgui.Separator()
-        if imgui.Button("Draw profile"):
+        if imgui.Button("Drawing"):
             if self.editor is None:
-                self.editor = profile_editor.Editor(self.head.skin, self.head.marks)
+                self.editor = drawing.Editor(self.head.skin, self.head.lines, self.head.marks)
             webbrowser.open(self.editor.start())
         imgui.SameLine()
-        imgui.Text("the centre line, in the browser")
+        imgui.Text("the profile, eye and jaw, in the browser")
         if self.status:
             imgui.TextColored((0.8, 0.1, 0.1, 1.0), self.status)
         self.follow_drawing()
+
+        imgui.Separator()
+        imgui.Text("Nose (head radii)")
+        nose = self.settings["nose"]
+        c4, nose["lower"] = imgui.SliderFloat("lower width", nose["lower"], 0.06, 0.25)
+        d4 = imgui.IsItemDeactivatedAfterEdit()
+        c5, nose["upper"] = imgui.SliderFloat("upper width", nose["upper"], 0.02, 0.2)
+        d5 = imgui.IsItemDeactivatedAfterEdit()
+        if imgui.Button("Reset nose"):
+            self.settings["nose"] = dict(head_fill.NOSE_WIDTHS)
+            c4 = d4 = True
+        if c4 or c5:
+            self.X = self.head.build(self.targets, self.settings["nose"])
+            self.update_shape()
+        if d4 or d5:
+            head_fill.save_settings(self.settings)
 
         imgui.Separator()
         imgui.Text("Display")
@@ -165,7 +191,11 @@ class Viewer:
         c1, self.show_lines = imgui.Checkbox("feature lines", self.show_lines)
         imgui.SameLine()
         c2, self.show_error = imgui.Checkbox("distance from the reference", self.show_error)
-        if changed or c1 or c2:
+        c3, self.show_source = imgui.Checkbox("where vertices come from", self.show_source)
+        if self.show_source:
+            for label, colour in SOURCES.values():
+                imgui.TextColored((*colour, 1.0), "  \u25a0 " + label)
+        if changed or c1 or c2 or c3:
             self.update_shape()
 
         self.model.ui()
@@ -175,11 +205,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--screenshots", type=Path, metavar="DIR")
+    parser.add_argument("--sources", action="store_true",
+                        help="start with the head coloured by where its vertices come from")
     parser.add_argument("--model", type=int, default=None, metavar="N",
                         help="show reference model N instead (1 = the first in the panel's list, 0 = none)")
     args = parser.parse_args()
 
     viewer = Viewer()
+    if args.sources:
+        viewer.show_source = True
+        viewer.update_shape()
     if args.model is not None:
         viewer.model.choice = args.model
         viewer.model.load()

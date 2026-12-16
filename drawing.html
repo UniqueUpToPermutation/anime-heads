@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Head drawing</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 13px -apple-system, system-ui, sans-serif; color: #222; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; height: 36px; display: flex; align-items: center; gap: 10px;
+         padding: 0 12px; background: #f4f4f4; border-bottom: 1px solid #ddd; z-index: 1; white-space: nowrap; }
+  #bar button { font: inherit; padding: 3px 10px; }
+  #bar button.on { background: #333; color: #fff; border: 1px solid #333; border-radius: 3px; }
+  #status { color: #666; }
+  #status.error { color: #b00; }
+  #help { margin-left: auto; color: #777; overflow: hidden; text-overflow: ellipsis; }
+  canvas { position: fixed; top: 37px; left: 0; display: block; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="tab-side" class="on">Side</button>
+  <button id="tab-front">Front</button>
+  <span>|</span>
+  <button id="undo">Undo</button>
+  <button id="redo">Redo</button>
+  <button id="reset">Reset to the reference</button>
+  <label><input type="checkbox" id="showref" checked> reference lines</label>
+  <label><input type="checkbox" id="showverts" checked> vertices</label>
+  <span id="status">loading…</span>
+  <span id="help">drag points · double-click a curve: add a point · double-click a point: corner / smooth ·
+    select + Delete: remove · scroll: zoom · drag empty space: pan</span>
+</div>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const COLOURS = { profile: "#d22", eye: "#1a8a4a", jaw: "#8e24aa" };
+const pictures = { side: new Image(), front: new Image() };
+let frames = null, shapes = null, reference = {}, vertices = [], drawing = null, pins = {};
+let view = "side";
+const cams = { side: null, front: null };  // pan and zoom per view: screen = picture * scale + (x, y)
+let undoStack = [], redoStack = [];
+let selected = null;  // { shape, k }
+let drag = null;
+
+// --- coordinates: world (x, y, z) in head radii -> picture px -> screen px ----------
+function toPic(p, v = view) {
+  const f = frames[v];
+  return [f.sign * (p[f.axis] - f.origin) * f.scale, (f.y_top - p[1]) * f.scale];
+}
+function toScreen(p, v = view) {
+  const q = toPic(p, v), c = cams[v];
+  return [q[0] * c.scale + c.x, q[1] * c.scale + c.y];
+}
+function fromScreen(s, old, v = view) {  // the two coordinates this view shows; the third kept
+  const f = frames[v], c = cams[v];
+  const q = [(s[0] - c.x) / c.scale, (s[1] - c.y) / c.scale];
+  const p = old.slice();
+  p[f.axis] = f.origin + q[0] / (f.sign * f.scale);
+  p[1] = f.y_top - q[1] / f.scale;
+  return p;
+}
+
+function resize() {
+  canvas.width = window.innerWidth * devicePixelRatio;
+  canvas.height = (window.innerHeight - 37) * devicePixelRatio;
+  canvas.style.width = window.innerWidth + "px";
+  canvas.style.height = (window.innerHeight - 37) + "px";
+  draw();
+}
+function fit(v) {
+  const w = canvas.width / devicePixelRatio, h = canvas.height / devicePixelRatio, f = frames[v];
+  const scale = Math.min(w / f.width, h / f.height) * 0.95;
+  cams[v] = { scale, x: (w - f.width * scale) / 2, y: (h - f.height * scale) / 2 };
+}
+
+// --- shapes -----------------------------------------------------------------------------
+// The jaw's first point is the profile's vertex at the bottom of the chin: it
+// follows the profile (the server says where), and its handle points straight
+// across so the jaw meets its mirror image smoothly.
+const pinned = (shape, k) => shape === "jaw" && k === 0;
+function applyPins() {
+  if (!pins.jaw || !drawing) return;
+  const a = A("jaw")[0], d = pins.jaw.map((v, i) => v - a.at[i]);
+  a.at = pins.jaw.slice();
+  a.out = [Math.abs(a.out[0] + d[0]), a.at[1], a.at[2]];
+}
+
+const A = shape => drawing[shape].anchors;
+const shown = () => Object.keys(shapes).filter(s => shapes[s].views.includes(view));
+const segCount = shape => shapes[shape].closed ? A(shape).length : A(shape).length - 1;
+function seg(shape, i) {
+  const a = A(shape), n = a.length, p = a[i % n], q = a[(i + 1) % n];
+  return [p.at, p.out, q.in, q.at];
+}
+function cubic(p0, p1, p2, p3, t) {
+  const s = 1 - t;
+  return [0, 1, 2].map(k => s*s*s*p0[k] + 3*s*s*t*p1[k] + 3*s*t*t*p2[k] + t*t*t*p3[k]);
+}
+
+// --- drawing --------------------------------------------------------------------------------
+function draw() {
+  const r = devicePixelRatio;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!frames || !drawing || !cams[view]) return;
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  const f = frames[view], c = cams[view];
+  ctx.drawImage(pictures[view], c.x, c.y, f.width * c.scale, f.height * c.scale);
+
+  if (document.getElementById("showref").checked) {
+    ctx.strokeStyle = "rgba(0,0,0,0.4)"; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+    for (const shape of shown()) {
+      ctx.beginPath();
+      reference[shape].forEach((p, k) => { const s = toScreen(p); k ? ctx.lineTo(...s) : ctx.moveTo(...s); });
+      if (shapes[shape].closed) ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  for (const shape of shown()) {
+    ctx.strokeStyle = COLOURS[shape]; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < segCount(shape); i++) {
+      const [p0, p1, p2, p3] = seg(shape, i).map(p => toScreen(p));
+      if (i === 0) ctx.moveTo(...p0);
+      ctx.bezierCurveTo(...p1, ...p2, ...p3);
+    }
+    ctx.stroke();
+  }
+
+  if (document.getElementById("showverts").checked) {
+    ctx.fillStyle = "#1565c0";
+    for (const v of vertices) { const s = toScreen(v); ctx.beginPath(); ctx.arc(s[0], s[1], 2.5, 0, 7); ctx.fill(); }
+  }
+
+  // handles: of the selected point and its neighbours
+  if (selected && shapes[selected.shape].views.includes(view)) {
+    for (const k of neighbours(selected)) {
+      const a = A(selected.shape)[k], s = toScreen(a.at);
+      for (const key of ["in", "out"]) {
+        if (!a[key]) continue;
+        const h = toScreen(a[key]);
+        ctx.strokeStyle = "#888"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(...s); ctx.lineTo(...h); ctx.stroke();
+        ctx.fillStyle = "#fff"; ctx.strokeStyle = "#555";
+        ctx.beginPath(); ctx.arc(h[0], h[1], 4, 0, 7); ctx.fill(); ctx.stroke();
+      }
+    }
+  }
+
+  ctx.font = "12px -apple-system, system-ui, sans-serif";
+  for (const shape of shown()) {
+    A(shape).forEach((a, k) => {
+      const s = toScreen(a.at), big = a.mark ? 5 : 4;
+      const isSel = selected && selected.shape === shape && selected.k === k;
+      ctx.fillStyle = isSel ? "#ff9800" : pinned(shape, k) ? "#999" : (a.mark ? "#111" : "#fff");
+      ctx.strokeStyle = "#111"; ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      if (a.corner) ctx.rect(s[0] - big, s[1] - big, 2 * big, 2 * big);
+      else ctx.arc(s[0], s[1], big, 0, 7);
+      ctx.fill(); ctx.stroke();
+      if (a.mark) {
+        ctx.fillStyle = "#111";
+        const left = shape === "profile" && view === "side";  // labels outside the face
+        const text = pinned(shape, k) ? a.mark + " (on the profile)" : a.mark;
+        ctx.fillText(text, left ? s[0] - 10 - ctx.measureText(text).width : s[0] + 9, s[1] + 4);
+      }
+    });
+  }
+}
+
+function neighbours(sel) {
+  const n = A(sel.shape).length, closed = shapes[sel.shape].closed;
+  const ks = [sel.k - 1, sel.k, sel.k + 1].map(k => closed ? (k + n) % n : k);
+  return [...new Set(ks)].filter(k => k >= 0 && k < n);
+}
+
+// --- hit testing --------------------------------------------------------------------------
+function hit(s) {
+  const near = (p, r) => { const q = toScreen(p); return Math.hypot(q[0] - s[0], q[1] - s[1]) <= r; };
+  if (selected && shapes[selected.shape].views.includes(view)) {  // handles sit on top
+    for (const k of neighbours(selected)) {
+      const a = A(selected.shape)[k];
+      for (const key of ["in", "out"]) if (a[key] && near(a[key], 7)) return { kind: "handle", shape: selected.shape, k, key };
+    }
+  }
+  for (const shape of shown())
+    for (let k = 0; k < A(shape).length; k++) if (near(A(shape)[k].at, 8)) return { kind: "anchor", shape, k };
+  return null;
+}
+
+function nearestOnCurve(s) {
+  let best = null;
+  for (const shape of shown()) {
+    for (let i = 0; i < segCount(shape); i++) {
+      const S = seg(shape, i);
+      for (let n = 0; n <= 200; n++) {
+        const t = n / 200, q = toScreen(cubic(...S, t)), d = Math.hypot(q[0] - s[0], q[1] - s[1]);
+        if (!best || d < best.d) best = { shape, i, t, d };
+      }
+    }
+  }
+  return best;
+}
+
+// --- edits ---------------------------------------------------------------------------------
+const copy = o => JSON.parse(JSON.stringify(o));
+function remember() { undoStack.push(copy(drawing)); if (undoStack.length > 200) undoStack.shift(); redoStack = []; }
+const lerp = (a, b, t) => a.map((v, k) => v + (b[k] - v) * t);
+
+function split(shape, i, t) {  // de Casteljau: same shape, one more point
+  const [p0, p1, p2, p3] = seg(shape, i), a = A(shape), n = a.length;
+  const b0 = lerp(p0, p1, t), b1 = lerp(p1, p2, t), b2 = lerp(p2, p3, t);
+  const c0 = lerp(b0, b1, t), c1 = lerp(b1, b2, t), m = lerp(c0, c1, t);
+  a[i % n].out = b0; a[(i + 1) % n].in = b2;
+  a.splice(i + 1, 0, { at: m, in: c0, out: c1, mark: null, corner: false });
+  return i + 1;
+}
+
+function removeAnchor(shape, k) {
+  const a = A(shape)[k];
+  if (!a || a.mark) return false;
+  A(shape).splice(k, 1);
+  return true;
+}
+
+function moveHandle(shape, k, key, p) {
+  const a = A(shape)[k], other = key === "in" ? "out" : "in";
+  if (pinned(shape, k)) p = [Math.max(p[0], 0.001), a.at[1], a.at[2]];  // straight across only
+  a[key] = p;
+  if (!a.corner && a[other]) {  // smooth: the other handle opposite, at its own length
+    const len = Math.hypot(...a[other].map((v, i) => v - a.at[i]));
+    const d = a.at.map((v, i) => v - p[i]), n = Math.hypot(...d) || 1;
+    a[other] = a.at.map((v, i) => v + d[i] / n * len);
+  }
+}
+
+function moveAnchor(shape, k, p) {
+  const a = A(shape)[k], d = p.map((v, i) => v - a.at[i]);
+  a.at = p;
+  for (const key of ["in", "out"]) if (a[key]) a[key] = a[key].map((v, i) => v + d[i]);
+}
+
+// --- saving ----------------------------------------------------------------------------------
+let saving = null, again = false;
+async function save() {
+  if (saving) { again = true; return; }
+  saving = fetch("/drawing", { method: "POST", body: JSON.stringify(drawing) }).then(r => r.json());
+  const res = await saving; saving = null;
+  if (res.error) status(res.error, true);
+  else { vertices = res.vertices; pins = res.pins; applyPins(); status("saved"); draw(); }
+  if (again) { again = false; save(); }
+}
+function status(text, error) { statusEl.textContent = text; statusEl.className = error ? "error" : ""; }
+
+// --- mouse and keys ---------------------------------------------------------------------------
+const pos = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+
+canvas.addEventListener("mousedown", e => {
+  const s = pos(e), h = hit(s);
+  if (h) {
+    remember();
+    if (h.kind === "anchor") selected = { shape: h.shape, k: h.k };
+    drag = { ...h, moved: false };
+  } else {
+    selected = null;
+    drag = { kind: "pan", start: s, cam: { ...cams[view] } };
+  }
+  draw();
+});
+window.addEventListener("mousemove", e => {
+  if (!drag) return;
+  const s = pos(e);
+  if (drag.kind === "pan") {
+    cams[view].x = drag.cam.x + s[0] - drag.start[0];
+    cams[view].y = drag.cam.y + s[1] - drag.start[1];
+  } else {
+    const a = A(drag.shape)[drag.k];
+    if (drag.kind === "anchor" && pinned(drag.shape, drag.k)) { status("the jaw starts on the profile: move it there", true); return; }
+    if (drag.kind === "anchor") moveAnchor(drag.shape, drag.k, fromScreen(s, a.at));
+    else moveHandle(drag.shape, drag.k, drag.key, fromScreen(s, a[drag.key]));
+    drag.moved = true;
+  }
+  draw();
+});
+window.addEventListener("mouseup", () => {
+  if (drag && drag.kind !== "pan") {
+    if (drag.moved) save(); else undoStack.pop();  // a click, not an edit
+  }
+  drag = null;
+});
+canvas.addEventListener("dblclick", e => {
+  const s = pos(e), h = hit(s);
+  if (h && h.kind === "anchor") {
+    const a = A(h.shape)[h.k];
+    if (!a.in || !a.out) return;  // the ends of an open curve have one handle
+    remember();
+    a.corner = !a.corner;
+    if (!a.corner) moveHandle(h.shape, h.k, "out", a.out);  // line the handles up again
+    save(); draw(); return;
+  }
+  const n = nearestOnCurve(s);
+  if (n && n.d < 10) { remember(); selected = { shape: n.shape, k: split(n.shape, n.i, n.t) }; save(); draw(); }
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const s = pos(e), f = Math.exp(-e.deltaY * 0.0015), c = cams[view];
+  c.x = s[0] - (s[0] - c.x) * f;
+  c.y = s[1] - (s[1] - c.y) * f;
+  c.scale *= f;
+  draw();
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if ((e.key === "Delete" || e.key === "Backspace") && selected) {
+    remember();
+    if (removeAnchor(selected.shape, selected.k)) { selected = null; save(); draw(); }
+    else { undoStack.pop(); status("landmark points cannot be removed", true); }
+  }
+});
+function undo() { if (!undoStack.length) return; redoStack.push(copy(drawing)); drawing = undoStack.pop(); selected = null; save(); draw(); }
+function redo() { if (!redoStack.length) return; undoStack.push(copy(drawing)); drawing = redoStack.pop(); selected = null; save(); draw(); }
+function setView(v) {
+  view = v;
+  document.getElementById("tab-side").className = v === "side" ? "on" : "";
+  document.getElementById("tab-front").className = v === "front" ? "on" : "";
+  if (selected && !shapes[selected.shape].views.includes(v)) selected = null;
+  draw();
+}
+document.getElementById("tab-side").onclick = () => setView("side");
+document.getElementById("tab-front").onclick = () => setView("front");
+document.getElementById("undo").onclick = undo;
+document.getElementById("redo").onclick = redo;
+document.getElementById("reset").onclick = async () => {
+  if (!confirm("Replace the whole drawing (profile, eye and jaw) with the fit to the reference?")) return;
+  remember();
+  const res = await fetch("/reset", { method: "POST" }).then(r => r.json());
+  drawing = res.drawing; vertices = res.vertices; pins = res.pins; applyPins(); selected = null;
+  status("reset to the reference"); draw();
+};
+document.getElementById("showref").onchange = draw;
+document.getElementById("showverts").onchange = draw;
+window.addEventListener("resize", resize);
+
+// --- start ---------------------------------------------------------------------------------
+(async () => {
+  const res = await fetch("/drawing").then(r => r.json());
+  frames = res.frames; shapes = res.shapes; reference = res.reference; vertices = res.vertices; drawing = res.drawing;
+  pins = res.pins; applyPins();
+  let waiting = 2;
+  for (const v of ["side", "front"]) {
+    pictures[v].onload = () => { if (--waiting === 0) { resize(); fit("side"); fit("front"); draw(); status("ready"); } };
+    pictures[v].src = "/" + v + ".png";
+  }
+})();
+</script>
+</body>
+</html>

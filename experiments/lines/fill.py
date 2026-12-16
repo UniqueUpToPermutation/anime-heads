@@ -17,8 +17,8 @@ mesh layout:
 
   python experiments/lines/fill.py [plain|sphere|template] [--screenshots]
 
-With --profile the centre-line vertices are placed on the drawn profile
-(profile.json) instead of the reference's centre line; the drawing page
+With --drawing the centre line and the outer eye loops are placed on the
+drawing (drawing.json) instead of the reference's lines; the drawing page
 opens in the browser, and the viewer rebuilds the head whenever the drawing
 changes. The distances shown are still from the reference.
 """
@@ -108,7 +108,7 @@ def main():
     ap.add_argument("mode", nargs="?", default="template", choices=("plain", "sphere", "template"))
     ap.add_argument("--age", type=int, default=12, help="the template's age (4, 8 or 12)")
     ap.add_argument("--screenshots", action="store_true")
-    ap.add_argument("--profile", action="store_true", help="put the centre line on the drawn profile (profile.json)")
+    ap.add_argument("--drawing", action="store_true", help="put the drawn lines on the drawing (drawing.json)")
     args = ap.parse_args()
     skin, lines, marks = L.build()
     mirror = mirror_of(skin)
@@ -126,15 +126,16 @@ def main():
           " on the lines: %d; filled in: %d" % (len(skin.V), (~main).sum(), ear.sum(), (inside & main).sum(),
                                                  (known & keep).sum(), (keep & ~known).sum()))
 
-    import profile_editor as drawn
+    import drawing as drawn
 
     def target():
-        """Where the line vertices go: the reference, with the centre line on
-        the drawn profile when --profile is given."""
+        """Where the line vertices go: the reference, with the drawn lines on
+        the drawing when --drawing is given."""
         Y = skin.V.copy()
-        if args.profile:
-            for v, (z, y) in drawn.place(drawn.load(skin, marks), skin, marks).items():
-                Y[v] = (0.0, y, z)
+        if args.drawing:
+            for v, p in drawn.place(drawn.load(skin, lines, marks), skin, lines, marks).items():
+                Y[v] = p
+                Y[mirror[v]] = (-p[0], p[1], p[2])
         return Y
 
     Y = target()
@@ -204,16 +205,16 @@ def main():
             ps.screenshot(str(path), transparent_bg=False)
             print("wrote", path)
     else:
-        if args.profile:
+        if args.drawing:
             import webbrowser
-            editor = drawn.Editor(skin, marks)
+            editor = drawn.Editor(skin, lines, marks)
             url = editor.start()
             print("drawing page:", url)
             webbrowser.open(url)
-            seen = [drawn.PROFILE_PATH.stat().st_mtime if drawn.PROFILE_PATH.exists() else None]
+            seen = [drawn.DRAWING_PATH.stat().st_mtime if drawn.DRAWING_PATH.exists() else None]
 
             def follow_drawing():
-                stamp = drawn.PROFILE_PATH.stat().st_mtime if drawn.PROFILE_PATH.exists() else None
+                stamp = drawn.DRAWING_PATH.stat().st_mtime if drawn.DRAWING_PATH.exists() else None
                 if stamp == seen[0]:
                     return
                 seen[0] = stamp
