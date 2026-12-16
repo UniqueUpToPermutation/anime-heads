@@ -16,19 +16,20 @@ Each edge loop leaving the opening (a spoke) is built there as a curve, from
 the opening to the outer eye loop, leaving each loop at right angles within
 the filled skin (along the skin, across the loop).
 
-The nostril triangle -- the line across the nose tip and, under the nose, the
-loop round the mouth between its corners -- is built from two widths
-(NOSE_WIDTHS, set in the viewer) and the profile's nose tip and the point under
-the nose. The lower width puts the corners (the nostril wings): level with the
-point under the nose and a little behind it. The upper width puts the shoulder
-of each side, where the line across the tip turns down: on the straight line
-from the tip to the corner. Curves join them. The lines that end on a corner
-(nose to eye, round the mouth) are shifted to follow it, fading out along them.
+The eye opening is the outer eye loop scaled about its centre and set back
+(EYE_OPENING). The nostril triangle -- the line across the nose tip and, under
+the nose, the loop round the mouth between its corners -- is drawn; the lines
+that end on its corner (nose to eye, round the mouth) are shifted to follow
+it, fading out along them.
 
-The centre line, the outer eye loops and the jaw lines can come from the drawing
+The mouth: the lips' outline (the loop through the top lip) and the line where
+the lips meet come from the drawing; the loop through the bottom lip, between
+them, is filled. The loop round the mouth is the reference's.
+
+The centre line, the outer eye loops, the jaw lines, the nostril triangle, the
+lips' outline and the line where they meet can come from the drawing
 (drawing.py).
 """
-import json
 from pathlib import Path
 
 import numpy as np
@@ -39,22 +40,11 @@ import head_lines as L
 
 ROOT = Path(__file__).resolve().parent
 TEMPLATE_AGE = 4  # whose layout is spread over the sphere
-SETTINGS_PATH = ROOT / "settings.json"
-NOSE_WIDTHS = {"lower": 0.129, "upper": 0.066}  # head radii; the reference's
 UNDER_NOSE = 1004  # the point under the nose, on the centre line
-CORNER_OFFSET = (0.010, -0.047)  # the corner: this much higher, further back than UNDER_NOSE
+# The eye opening from the outer eye loop: scaled about its centre (across, up,
+# depth) and moved (toward the nose, up, back). The mean over the four ages.
+EYE_OPENING = {"scale": (0.891, 0.832, 0.916), "offset": (-0.011, 0.001, -0.066)}
 
-
-def load_settings():
-    """The viewer's settings (the nose widths), or the defaults."""
-    out = {"nose": dict(NOSE_WIDTHS)}
-    if SETTINGS_PATH.exists():
-        out["nose"].update(json.loads(SETTINGS_PATH.read_text()).get("nose", {}))
-    return out
-
-
-def save_settings(settings):
-    SETTINGS_PATH.write_text(json.dumps(settings, indent=1) + "\n")
 
 def model(age):
     return L.ROOT / f"references/AnimeMaleBaseMeshAge_{age}/AnimeMaleBaseMeshAge_{age}.obj"
@@ -279,6 +269,10 @@ class FilledHead:
         for r, _ in self.spokes:
             self.spoke_vertices[r[1:-1]] = True
         self.setup_nose()
+        self.eye_opening = np.zeros(len(skin.V), bool)
+        for r, _ in self.spokes:
+            self.eye_opening[r[0]] = True
+        self.setup_mouth()
         self.faces = [f for f in skin.F if self.keep[f].all()]
         # The sphere the fill starts from.
         other = L.Skin(model(age))
@@ -326,50 +320,53 @@ class FilledHead:
         eye = eye if eye[0] == corner else eye[::-1]
         self.nose = {"tip": tip, "side": side, "base": base, "corner": corner,
                      "follow": [eye, outer]}
-        self.nose_vertices = np.zeros(len(self.skin.V), bool)
-        for r in (side[1:], base[1:-1]):
-            self.nose_vertices[r] = True
-            self.nose_vertices[self.mirror[r]] = True
 
-    def place_nose(self, Y, widths, normals):
-        """Put the nostril triangle into Y (both sides) from the two widths."""
-        nz, V = self.nose, Y
-        tip, side, base, corner = nz["tip"], nz["side"], nz["base"], nz["corner"]
-        lower, upper = widths["lower"], widths["upper"]
-        K = V[UNDER_NOSE] + np.array([lower, *CORNER_OFFSET])
-        shoulder = V[tip] + upper / lower * (K - V[tip])
-        move = K - V[corner]
+    def half_ring(self, name, top):
+        """The right half of a closed line, from its centre-line vertex `top`
+        round to the centre line again."""
+        V, ring = self.skin.V, self.lines[name][:-1]
+        n, i = len(ring), ring.index(top)
+        step = 1 if V[ring[(i + 1) % n], 0] > 0 else -1
+        out = [top]
+        while True:
+            out.append(ring[(ring.index(out[-1]) + step) % n])
+            if abs(V[out[-1], 0]) < 1e-6:
+                return out
 
-        def across(v):
-            d = np.array([1.0, 0, 0]) - normals[v][0] * normals[v]
-            return d / np.linalg.norm(d)
+    def setup_mouth(self):
+        """The loop through the bottom lip is taken out of the lines, to be
+        filled between the drawn outline and meeting line."""
+        V = self.skin.V
+        bottom = self.lines["lips, through the bottom lip"]
+        bottom = self.half_ring("lips, through the bottom lip", next(v for v in bottom if abs(V[v, 0]) < 1e-6))
+        for v in bottom[1:-1]:
+            self.known[v] = self.known[self.mirror[v]] = False
 
-        def unit(d):
-            return d / np.linalg.norm(d)
-
-        def curve(r, p0, m0, p1, m1):
-            S = self.sphere[r]
-            seg = np.linalg.norm(np.diff(S, axis=0), axis=1)
-            L = np.linalg.norm(p1 - p0)
-            return hermite(p0, m0 * L, p1, m1 * L, (np.cumsum(seg) / seg.sum())[:-1])
-
-        P = dict()
-        # the lines ending on the corner follow it, fading out along them
-        for line in nz["follow"]:
+    def follow_nose(self, Y):
+        """The lines that end on the nostril corner (nose to eye, round the
+        mouth) follow it where the drawing puts it, fading out along them."""
+        V, corner = self.skin.V, self.nose["corner"]
+        move = Y[corner] - V[corner]
+        if not move.any():
+            return
+        for line in self.nose["follow"]:
             d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(V[line], axis=0), axis=1))]
             w = 1 - d / d[-1]
             for v, f in zip(line[1:-1], w[1:-1]):
-                P[v] = V[v] + f * move
-        mid = len(side) // 2
-        t = unit(K - V[tip])
-        P.update(zip(side[1:mid], curve(side[:mid + 1], V[tip], across(tip), shoulder, t)))
-        P[side[mid]] = shoulder
-        P.update(zip(side[mid + 1:-1], curve(side[mid:], shoulder, t, K, unit(K - shoulder))))
-        P[corner] = K
-        P.update(zip(base[1:-1], curve(base, V[UNDER_NOSE], across(UNDER_NOSE), K, unit(K - V[UNDER_NOSE]))))
-        for v, p in P.items():
-            Y[v] = p
-            Y[self.mirror[v]] = (-p[0], p[1], p[2])
+                Y[v] = V[v] + f * move
+                Y[self.mirror[v]] = (-Y[v][0], Y[v][1], Y[v][2])
+
+    def place_eye_opening(self, Y):
+        """The eye opening (both sides): the outer eye loop scaled about its
+        centre and set back (EYE_OPENING), vertex by vertex along the spokes."""
+        pairs = [(r[0], r[-1]) for r, side in self.spokes if side == "eye"]
+        inner = np.array([a for a, _ in pairs])
+        R = Y[[b for _, b in pairs]]
+        c = R.mean(axis=0)
+        scale, offset = np.array(EYE_OPENING["scale"]), np.array(EYE_OPENING["offset"])
+        O = c + scale * (R - c) + offset
+        Y[inner] = O
+        Y[self.mirror[inner]] = O * (-1, 1, 1)
 
     def targets(self, drawing=None):
         """Where the line vertices go: the reference's lines, with the drawn
@@ -383,14 +380,13 @@ class FilledHead:
                 Y[self.mirror[v]] = (-p[0], p[1], p[2])
         return Y
 
-    def build(self, targets, nose=None):
-        """Every vertex: the line vertices at their targets, the rest filled in.
-        With nose widths given, the nostril triangle is built from them first
-        (the fill is run once to find the skin's slope there)."""
-        if nose is not None:
-            normals = vertex_normals(self.fill(targets), self.faces)
-            targets = targets.copy()
-            self.place_nose(targets, nose, normals)
+    def build(self, targets):
+        """Every vertex: the line vertices at their targets (with the eye
+        opening and the lines at the nostril corners derived from them), the
+        rest filled in."""
+        targets = targets.copy()
+        self.place_eye_opening(targets)
+        self.follow_nose(targets)
         X = self.fill(targets)
         self.build_lids(X)
         return X
@@ -435,13 +431,13 @@ class FilledHead:
 
     def sources(self, drawing=None):
         """Where each vertex's position comes from: an array of
-        "drawing", "line", "point", "lid curve", "nose widths" or "fill"."""
+        "drawing", "line", "point", "lid curve", "eye opening" or "fill"."""
         kind = np.full(len(self.skin.V), "fill", dtype=object)
         kind[self.known] = "line"
         for v in POINTS.values():
             kind[v] = kind[self.mirror[v]] = "point"
         kind[self.spoke_vertices] = "lid curve"
-        kind[self.nose_vertices] = "nose widths"
+        kind[self.eye_opening] = "eye opening"
         if drawing is not None:
             import drawing as drawn
             for v in drawn.place(drawing, self.skin, self.lines, self.marks):

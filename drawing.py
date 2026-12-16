@@ -14,11 +14,30 @@ of the reference, in the side and front views.
            follows the profile and cannot be dragged; its handle there points
            straight across, so the jaw is smooth where it meets its mirror
            image.
+  nose     the nostril triangle: an open chain from the nose tip (head_lines.py's
+           "across the nose tip") out to the nostril's corner (a sharp point)
+           and back along the loop round the mouth to the point under the
+           nose; the left is its mirror image. Drawn in both views. Both ends
+           are the profile's, so they follow it and cannot be dragged; the
+           handle under the nose points straight across, the tip's is free.
+  lips     the outline of the lips (head_lines.py's "lips, through the top
+           lip"): an open chain from the front of the top lip out to the mouth's
+           corner (a sharp point) and back under the bottom lip to the crease
+           below it; the left is its mirror image. Drawn in both views. Both
+           ends are the profile's, so they follow it and cannot be dragged;
+           their handles point straight across.
+  mouth    the line where the lips meet (head_lines.py's "round the lips"):
+           from the upper lip's edge out to the mouth's corner and back along
+           the lower lip's edge; pinned to the profile at both ends like the
+           lips. With the mouth closed its two halves lie almost on top of
+           each other.
 
 Some points are tied to landmarks (for the profile: back of neck, brow, nose
 tip, lips, chin, front of neck; for the eye: its inner and outer corners, top
 and bottom; for the jaw: its start, its corner and its end on the loop round
-the ear); the rest are free. Points are kept as (x, y, z) in head radii.
+the ear; for the nose: the tip, the nostril and under the nose; for the lips:
+the top, the corner and the bottom; for the mouth: the upper edge, the corner and
+the lower edge); the rest are free. Points are kept as (x, y, z) in head radii.
 
 The line's vertices are placed on the drawing: each vertex between two
 landmarks keeps its share of the way between them, measured along the
@@ -54,11 +73,25 @@ EYE_MARKS = ("inner corner", "top", "outer corner", "bottom")  # round the loop,
 EYE_LINE = "eye, outer"
 JAW_MARKS = ("jaw start", "jaw corner", "jaw end")
 JAW_LINE = "jaw"
+NOSE_MARKS = ("tip", "nostril", "under the nose")
+LIPS_MARKS = ("lip top", "lip corner", "lip bottom")
+MOUTH_MARKS = ("upper edge", "mouth corner", "lower edge")
+MOUTH_LINE = "round the lips"
+LIPS_LINE = "lips, through the top lip"
 SHAPES = {"profile": {"closed": False, "views": ["side"]},
           "eye": {"closed": True, "views": ["front", "side"]},
-          "jaw": {"closed": False, "views": ["front", "side"]}}
-MARKS = {"profile": PROFILE_MARKS, "eye": EYE_MARKS, "jaw": JAW_MARKS}
-TOLERANCE = {"profile": 0.015, "eye": 0.01, "jaw": 0.01}  # head radii (about 1 px of the drawing)
+          "jaw": {"closed": False, "views": ["front", "side"]},
+          "nose": {"closed": False, "views": ["front", "side"]},
+          "lips": {"closed": False, "views": ["front", "side"]},
+          "mouth": {"closed": False, "views": ["front", "side"]}}
+MARKS = {"profile": PROFILE_MARKS, "eye": EYE_MARKS, "jaw": JAW_MARKS, "nose": NOSE_MARKS, "lips": LIPS_MARKS,
+         "mouth": MOUTH_MARKS}
+CORNERS = {"profile": PROFILE_CORNERS, "jaw": {"jaw corner"}, "nose": {"tip", "nostril"}, "lips": {"lip corner"},
+           "mouth": {"mouth corner"}}
+# Ends on the profile: they follow it. True: its handle points straight across.
+PINNED = {"jaw": {"first": True}, "nose": {"first": False, "last": True},
+          "lips": {"first": True, "last": True}, "mouth": {"first": True, "last": True}}
+TOLERANCE = {"profile": 0.015, "eye": 0.01, "jaw": 0.01, "nose": 0.006, "lips": 0.01, "mouth": 0.006}  # head radii (about 1 px of the drawing)
 PICTURE_SCALE = 360  # picture pixels per head radius
 
 
@@ -133,6 +166,30 @@ def reference_line(skin, lines, marks, shape):
     if shape == "jaw":
         line = list(lines[JAW_LINE])
         return line, {"jaw start": 0, "jaw corner": line.index(marks["jaw corner"]), "jaw end": len(line) - 1}
+    if shape == "nose":
+        c = lines["across the nose tip"]
+        tip = c.index(marks["nose tip"])
+        side = c[tip:] if skin.V[c[-1], 0] > 0 else c[tip::-1]
+        ring = lines["round the mouth"][:-1]
+        under = max((v for v in ring if abs(skin.V[v, 0]) < 1e-6), key=lambda v: skin.V[v, 1])
+        n, b, k = len(ring), ring.index(under), ring.index(side[-1])
+        step = 1 if (k - b) % n < n / 2 else -1
+        base = [ring[(b + step * j) % n] for j in range((k - b) * step % n + 1)]
+        line = side + base[::-1][1:]
+        return line, {"tip": 0, "nostril": len(side) - 1, "under the nose": len(line) - 1}
+    if shape in ("lips", "mouth"):
+        name, top_mark, names = ((LIPS_LINE, "top lip", LIPS_MARKS) if shape == "lips"
+                                 else (MOUTH_LINE, "upper lip edge", MOUTH_MARKS))
+        ring = lines[name][:-1]
+        n, top = len(ring), ring.index(marks[top_mark])
+        step = 1 if skin.V[ring[(top + 1) % n], 0] > 0 else -1
+        line = [ring[top]]
+        while True:
+            line.append(ring[(ring.index(line[-1]) + step) % n])
+            if abs(skin.V[line[-1], 0]) < 1e-6:
+                break
+        corner = int(np.argmax(skin.V[line, 0]))
+        return line, {names[0]: 0, names[1]: corner, names[2]: len(line) - 1}
     ring = lines[EYE_LINE][:-1]
     V = skin.V[ring]
     at = {"inner corner": int(np.argmin(V[:, 0])), "top": int(np.argmax(V[:, 1])),
@@ -153,12 +210,14 @@ def default_shape(skin, lines, marks, shape):
     n = len(P)
     closed = SHAPES[shape]["closed"]
     names = MARKS[shape]
-    corners = {"profile": PROFILE_CORNERS, "jaw": {"jaw corner"}}.get(shape, set())
+    corners = CORNERS.get(shape, set())
 
     def tangents(k, mark):
         """(leaving, arriving) unit directions at index k."""
-        if mark == "jaw start":  # straight across, to meet its mirror image smoothly
+        if mark in ("jaw start", "lip top", "upper edge"):  # straight across, to meet its mirror image smoothly
             return np.array([1.0, 0, 0]), None
+        if mark in ("lip bottom", "under the nose", "lower edge"):
+            return None, np.array([-1.0, 0, 0])
         if closed:
             t = _unit(P[(k + 1) % n] - P[k - 1])
             return t, t
@@ -196,19 +255,20 @@ def default_shape(skin, lines, marks, shape):
             for key in ("at", "in", "out"):
                 if a[key] is not None:
                     a[key][0] = 0.0
-    if shape == "jaw":
-        pin_jaw(anchors, P[0])
+    pin(anchors, shape, {"first": P[0], "last": P[-1]})
     return {"anchors": anchors}
 
 
-def pin_jaw(anchors, at):
-    """The jaw's first point at `at` (the profile's vertex at the chin), its handle
-    moved along and kept pointing straight across."""
-    first = anchors[0]
-    d = np.asarray(at, float) - np.asarray(first["at"], float)
-    first["at"] = [0.0, float(at[1]), float(at[2])]
-    out = np.asarray(first["out"], float) + d
-    first["out"] = [float(abs(out[0])), first["at"][1], first["at"][2]]
+def pin(anchors, shape, at):
+    """Put a shape's pinned ends (PINNED) at `at` ({"first"/"last": the
+    profile's vertex there}), each handle moved along and kept pointing
+    straight across."""
+    for end, across in PINNED.get(shape, {}).items():
+        a, key = (anchors[0], "out") if end == "first" else (anchors[-1], "in")
+        d = np.asarray(at[end], float) - np.asarray(a["at"], float)
+        a["at"] = [0.0, float(at[end][1]), float(at[end][2])]
+        h = np.asarray(a[key], float) + d
+        a[key] = [float(abs(h[0])), a["at"][1], a["at"][2]] if across else h.tolist()
 
 
 def default_drawing(skin, lines, marks):
@@ -249,7 +309,8 @@ def check(drawing):
 def place(drawing, skin, lines, marks):
     """Where the drawn lines' vertices go: {vertex: (x, y, z)} (the right
     side's; the left is its mirror image). The inside of the mouth is left
-    out. The jaw starts where the profile puts its vertex there."""
+    out. The pinned ends of the jaw, nose and lips are where the profile puts
+    its vertices there."""
     check(drawing)
     out = {}
     for shape, kind in SHAPES.items():  # the profile first: the jaw starts on it
@@ -257,9 +318,9 @@ def place(drawing, skin, lines, marks):
         names = MARKS[shape]
         where = {a["mark"]: k for k, a in enumerate(A) if a.get("mark")}
         line, at = reference_line(skin, lines, marks, shape)
-        if shape == "jaw":
+        if shape in PINNED:
             A = json.loads(json.dumps(A))
-            pin_jaw(A, out[line[0]])
+            pin(A, shape, {end: out[line[0 if end == "first" else -1]] for end in PINNED[shape]})
         P, n = skin.V[line], len(line)
         pairs = list(zip(names, names[1:])) + ([(names[-1], names[0])] if kind["closed"] else [])
         for a, b in pairs:
@@ -338,10 +399,13 @@ class Editor:
 
     def state(self, drawing):
         placed = place(drawing, self.skin, self.lines, self.marks)
-        jaw, _ = reference_line(self.skin, self.lines, self.marks, "jaw")
+        pins = {}  # where the pinned ends are: on the profile
+        for shape, ends in PINNED.items():
+            line, _ = reference_line(self.skin, self.lines, self.marks, shape)
+            pins[shape] = {end: list(placed[line[0 if end == "first" else -1]]) for end in ends}
+            pins[shape]["across"] = [end for end, across in ends.items() if across]
         return {"drawing": drawing, "shapes": SHAPES, "frames": self.frames, "reference": self.reference,
-                "vertices": [list(p) for p in placed.values()],
-                "pins": {"jaw": list(placed[jaw[0]])}}  # where the jaw starts: on the profile
+                "vertices": [list(p) for p in placed.values()], "pins": pins}
 
     def start(self):
         if self._server is None:

@@ -34,7 +34,7 @@
 "use strict";
 const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
 const statusEl = document.getElementById("status");
-const COLOURS = { profile: "#d22", eye: "#1a8a4a", jaw: "#8e24aa" };
+const COLOURS = { profile: "#d22", eye: "#1a8a4a", jaw: "#8e24aa", nose: "#00897b", lips: "#e65100", mouth: "#c2185b" };
 const pictures = { side: new Image(), front: new Image() };
 let frames = null, shapes = null, reference = {}, vertices = [], drawing = null, pins = {};
 let view = "side";
@@ -75,15 +75,30 @@ function fit(v) {
 }
 
 // --- shapes -----------------------------------------------------------------------------
-// The jaw's first point is the profile's vertex at the bottom of the chin: it
-// follows the profile (the server says where), and its handle points straight
-// across so the jaw meets its mirror image smoothly.
-const pinned = (shape, k) => shape === "jaw" && k === 0;
+// Some ends are the profile's vertices (the jaw's start at the chin, both ends
+// of the nose and the lips): they follow the profile (the server says where).
+// Most of their handles point straight across, so the shape meets its mirror
+// image smoothly; the nose tip's is free (a point).
+function pinEnd(shape, k) {
+  const p = pins[shape];
+  if (!p || !drawing) return null;
+  const across = end => (p.across || []).includes(end);
+  if (k === 0 && p.first) return { at: p.first, key: "out", across: across("first") };
+  if (k === A(shape).length - 1 && p.last) return { at: p.last, key: "in", across: across("last") };
+  return null;
+}
+const pinned = (shape, k) => pinEnd(shape, k) !== null;
 function applyPins() {
-  if (!pins.jaw || !drawing) return;
-  const a = A("jaw")[0], d = pins.jaw.map((v, i) => v - a.at[i]);
-  a.at = pins.jaw.slice();
-  a.out = [Math.abs(a.out[0] + d[0]), a.at[1], a.at[2]];
+  if (!drawing) return;
+  for (const shape in pins) {
+    for (const k of [0, A(shape).length - 1]) {
+      const e = pinEnd(shape, k);
+      if (!e) continue;
+      const a = A(shape)[k], d = e.at.map((v, i) => v - a.at[i]);
+      a.at = e.at.slice();
+      a[e.key] = e.across ? [Math.abs(a[e.key][0] + d[0]), a.at[1], a.at[2]] : a[e.key].map((v, i) => v + d[i]);
+    }
+  }
 }
 
 const A = shape => drawing[shape].anchors;
@@ -186,9 +201,13 @@ function hit(s) {
       for (const key of ["in", "out"]) if (a[key] && near(a[key], 7)) return { kind: "handle", shape: selected.shape, k, key };
     }
   }
+  let best = null, bestD = 8;  // the nearest point within reach: points of different shapes can lie close
   for (const shape of shown())
-    for (let k = 0; k < A(shape).length; k++) if (near(A(shape)[k].at, 8)) return { kind: "anchor", shape, k };
-  return null;
+    for (let k = 0; k < A(shape).length; k++) {
+      const q = toScreen(A(shape)[k].at), d = Math.hypot(q[0] - s[0], q[1] - s[1]);
+      if (d <= bestD) { best = { kind: "anchor", shape, k }; bestD = d; }
+    }
+  return best;
 }
 
 function nearestOnCurve(s) {
@@ -228,7 +247,8 @@ function removeAnchor(shape, k) {
 
 function moveHandle(shape, k, key, p) {
   const a = A(shape)[k], other = key === "in" ? "out" : "in";
-  if (pinned(shape, k)) p = [Math.max(p[0], 0.001), a.at[1], a.at[2]];  // straight across only
+  const e = pinEnd(shape, k);
+  if (e && e.across) p = [Math.max(p[0], 0.001), a.at[1], a.at[2]];  // straight across only
   a[key] = p;
   if (!a.corner && a[other]) {  // smooth: the other handle opposite, at its own length
     const len = Math.hypot(...a[other].map((v, i) => v - a.at[i]));
@@ -278,7 +298,7 @@ window.addEventListener("mousemove", e => {
     cams[view].y = drag.cam.y + s[1] - drag.start[1];
   } else {
     const a = A(drag.shape)[drag.k];
-    if (drag.kind === "anchor" && pinned(drag.shape, drag.k)) { status("the jaw starts on the profile: move it there", true); return; }
+    if (drag.kind === "anchor" && pinned(drag.shape, drag.k)) { status("this point is on the profile: move it there", true); return; }
     if (drag.kind === "anchor") moveAnchor(drag.shape, drag.k, fromScreen(s, a.at));
     else moveHandle(drag.shape, drag.k, drag.key, fromScreen(s, a[drag.key]));
     drag.moved = true;
@@ -335,7 +355,7 @@ document.getElementById("tab-front").onclick = () => setView("front");
 document.getElementById("undo").onclick = undo;
 document.getElementById("redo").onclick = redo;
 document.getElementById("reset").onclick = async () => {
-  if (!confirm("Replace the whole drawing (profile, eye and jaw) with the fit to the reference?")) return;
+  if (!confirm("Replace the whole drawing (profile, eye, jaw, nose, lips and mouth) with the fit to the reference?")) return;
   remember();
   const res = await fetch("/reset", { method: "POST" }).then(r => r.json());
   drawing = res.drawing; vertices = res.vertices; pins = res.pins; applyPins(); selected = null;

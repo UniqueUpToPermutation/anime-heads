@@ -52,7 +52,7 @@ SOURCES = {
     "line": ("from the reference's lines", (0.15, 0.35, 0.85)),
     "point": ("from the reference (cheek point)", (0.1, 0.65, 0.95)),
     "lid curve": ("generated: lid curves", (0.9, 0.1, 0.8)),
-    "nose widths": ("generated: from the nose widths", (0.1, 0.75, 0.3)),
+    "eye opening": ("generated: from the outer eye loop", (0.1, 0.75, 0.3)),
     "fill": ("generated: fill", (0.85, 0.85, 0.8)),
 }
 
@@ -63,7 +63,6 @@ class Viewer:
         self.show_lines = True
         self.show_error = False
         self.show_source = False
-        self.settings = head_fill.load_settings()
         self.editor = None
         self.status = ""
 
@@ -112,7 +111,7 @@ class Viewer:
             return
         self.status = ""
         self.targets = targets
-        self.X = h.build(targets, self.settings["nose"])
+        self.X = h.build(targets)
         self.source = h.sources(drawing.load(h.skin, h.lines, h.marks))
         self.update_shape()
 
@@ -164,26 +163,10 @@ class Viewer:
                 self.editor = drawing.Editor(self.head.skin, self.head.lines, self.head.marks)
             webbrowser.open(self.editor.start())
         imgui.SameLine()
-        imgui.Text("the profile, eye and jaw, in the browser")
+        imgui.Text("the profile, eye, jaw, nose and lips, in the browser")
         if self.status:
             imgui.TextColored((0.8, 0.1, 0.1, 1.0), self.status)
         self.follow_drawing()
-
-        imgui.Separator()
-        imgui.Text("Nose (head radii)")
-        nose = self.settings["nose"]
-        c4, nose["lower"] = imgui.SliderFloat("lower width", nose["lower"], 0.06, 0.25)
-        d4 = imgui.IsItemDeactivatedAfterEdit()
-        c5, nose["upper"] = imgui.SliderFloat("upper width", nose["upper"], 0.02, 0.2)
-        d5 = imgui.IsItemDeactivatedAfterEdit()
-        if imgui.Button("Reset nose"):
-            self.settings["nose"] = dict(head_fill.NOSE_WIDTHS)
-            c4 = d4 = True
-        if c4 or c5:
-            self.X = self.head.build(self.targets, self.settings["nose"])
-            self.update_shape()
-        if d4 or d5:
-            head_fill.save_settings(self.settings)
 
         imgui.Separator()
         imgui.Text("Display")
