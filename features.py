@@ -16,13 +16,15 @@ next.
 Then the outlines: the depth of the midline controls is fitted (least squares)
 so the face's midline, seen from the side, runs along the drawn profile, and
 the width of the jaw controls and the height of the chin's bottom so its
-outline from the front runs along the drawn jaw. The throat goes to the end of
-the profile.
+outline from the front runs along the drawn outline (jaw) below the eyes;
+above, the outline is the head sphere's, which the controls do not shape. The
+throat goes to the end of the profile.
 """
 import numpy as np
 
 from reference import FRONT_AXIS, ROW_SCALE
 from strokes import _bezier, _to_world
+from controls import _anchors
 
 # Control: (shape, part, fraction of the part's length). The parts of the eye's
 # outline, "upper" and "lower", run from its inner (left) corner to the outer.
@@ -46,6 +48,14 @@ BETWEEN = {"nose base": ("nose tip", "mouth top"), "nostril": ("nose tip", "mout
            "nose side": ("nose tip", "mouth top"), "upper lip": ("nose base", "mouth top"),
            "lower lip": ("mouth bottom", "chin"), "chin crease": ("mouth bottom", "chin")}
 SAMPLES = 100  # per curve
+CHIN = "chin bottom"  # its height comes from the end of the drawn jaw (then the fit)
+CARRY_FROM = 1.5  # pixels: smaller moves of the drawn features don't carry the others
+# Depths from the side drawing (see side_depths).
+LIDS = tuple(ON_OUTLINES)
+MOUTH_SIDES = ("mouth top side", "mouth corner", "mouth bottom side")
+JAWLINE = ("jaw corner", "jaw side", "jaw front", "chin side")
+SIDE_SET = set(LIDS) | set(MOUTH_SIDES) | set(JAWLINE)  # their z comes from the side drawing
+SKULL = ("crown", "back top", "back", "nape", "head side", "side top", "below ear")
 
 
 def _parts(loop, start, end):
@@ -116,6 +126,13 @@ def follow_drawing(rig, lines, head):
         along = np.clip(x / corner[0], 0, 1)
         targets[name] = np.array([x * places["mouth corner"][0] / corner[0], y + lift + bend * along])
 
+    tip3 = places[NOSE]
+    targets[NOSE] = tip3[:2]
+    chin_end = _to_world(np.array([lines["jaw"][-1]["points"][-1][:2]], float), head)[0]
+    targets[CHIN] = np.array([0.0, chin_end[1]])
+    carry(rig, targets, set(BETWEEN) | {THROAT} | set(SKULL), CARRY_FROM / (head.radius * ROW_SCALE))
+    del targets[NOSE], targets[CHIN]
+
     moved = False
     for name, xy in targets.items():
         control = rig.controls[name]
@@ -128,7 +145,109 @@ def follow_drawing(rig, lines, head):
     for name, (a, b) in BETWEEN.items():
         x, _, z = rig.controls[name].position
         rig.move(name, (x, height(a) + between[name] * (height(b) - height(a)), z))
+    moved = side_depths(rig, lines, head) or moved
     return fit_outlines(rig, lines, head) or moved
+
+
+def _side_parts(loop, head):
+    """The eye seen from the side, as two parts in world (z, y) from its
+    front-most point (the inner corner) to its back-most (the outer corner),
+    the upper first."""
+    first = [head.side_to_world(*c["points"][0]) for c in loop]
+    depth = [z for z, _ in first]
+    parts = _parts(loop, int(np.argmax(depth)), int(np.argmin(depth)))  # in side pixels
+    return [np.array([head.side_to_world(*p) for p in part]) for part in parts]
+
+
+def _depth_at_height(line, y):
+    """z of a side line (world (z, y), dense) where it passes height y: the
+    first crossing from its start; None if it never does."""
+    d = line[:, 1] - y
+    k = np.flatnonzero(np.sign(d[:-1]) != np.sign(d[1:]))
+    if not len(k):
+        return None
+    k = k[0]
+    t = d[k] / (d[k] - d[k + 1]) if d[k] != d[k + 1] else 0.0
+    return line[k, 0] + t * (line[k + 1, 0] - line[k, 0])
+
+
+def _depth_on_arch(side, front, fraction, y, upper):
+    """Depth of a lid control: where the eye seen from the side (world (z, y),
+    from the inner corner) passes the control's height y, on the same side of
+    the lid's highest (upper) or lowest (lower) point as the control is along
+    the eye from the front (world (x, y), from the inner corner)."""
+    pick = np.argmax if upper else np.argmin
+    run = np.r_[0, np.cumsum(np.linalg.norm(np.diff(front, axis=0), axis=1))]
+    before = fraction * run[-1] <= run[pick(front[:, 1])]
+    apex = pick(side[:, 1])
+    piece = side[:apex + 1] if before else side[apex:]
+    if not before:
+        piece = piece[::-1]  # from the outer corner
+    z = _depth_at_height(piece, y)
+    return piece[np.abs(piece[:, 1] - y).argmin(), 0] if z is None else z
+
+
+def side_depths(rig, lines, head):
+    """Sets the depth of the controls the side drawing shows:
+    - the lids: where the eye seen from the side passes their height, on the
+      same side of the lid's arch as from the front;
+    - the mouth's sides and corner: along the mouth line from the side, as far
+      as they are from the middle towards the corner from the front;
+    - the jaw: where the jawline passes their height (or its nearest end).
+    Returns whether anything moved."""
+    depth = {}
+    sides = dict(zip(("upper", "lower"), _side_parts(lines["eye side"], head)))
+    eye = lines["eye"]
+    across = [c["points"][0][0] for c in eye]
+    fronts = dict(zip(("upper", "lower"), _parts(eye, int(np.argmin(across)), int(np.argmax(across)))))
+    for name, (_, part, fraction) in ON_OUTLINES.items():
+        y = rig.controls[name].position[1]
+        depth[name] = _depth_on_arch(sides[part], _to_world(fronts[part], head), fraction, y, part == "upper")
+    mouth = _dense(lines["mouth side"], head.side_to_world)
+    corner_x = rig.controls["mouth corner"].position[0]
+    for name in MOUTH_SIDES:
+        along = np.clip(rig.controls[name].position[0] / corner_x, 0, 1)
+        depth[name] = _along(mouth, along)[0]
+    jawline = _dense(lines["jawline"], head.side_to_world)
+    for name in JAWLINE:  # past an end of the jawline: the depth at that end
+        y = rig.controls[name].position[1]
+        z = _depth_at_height(jawline, y)
+        depth[name] = jawline[np.abs(jawline[:, 1] - y).argmin(), 0] if z is None else z
+    moved = False
+    for name, z in depth.items():
+        x, y, old = rig.controls[name].position
+        if abs(z - old) > 1e-7:
+            moved = True
+            rig.move(name, (x, y, z))
+    return moved
+
+
+def carry(rig, targets, skip, least=0.0):
+    """Moves the controls the drawing doesn't place (x and y) along with the
+    nearby ones it does, so the face between them keeps its shape when a
+    feature moves far. The rest of the head stays put: the rig's anchors are
+    held still. Depth is kept. Moves shorter than `least` carry nothing, so
+    the fit's small corrections don't creep."""
+    names = list(targets)
+    sources, moves = [], []
+    for name in names:
+        position = rig.controls[name].position
+        move = np.r_[targets[name] - position[:2], 0.0]
+        if np.linalg.norm(move) < least:
+            move[:] = 0
+        for side in ((1, -1) if rig.controls[name].paired else (1,)):
+            sources.append(position * (side, 1, 1))
+            moves.append(move * (side, 1, 1))
+    still = _anchors(rig.handle_positions())
+    sources = np.vstack([sources, still])
+    moves = np.vstack([moves, np.zeros_like(still)])
+    for name, control in rig.controls.items():
+        if name in targets or name in skip:
+            continue
+        weight = 1 / np.maximum(np.linalg.norm(sources - control.position, axis=1), 1e-3) ** 3
+        move = np.einsum("s,sk->k", weight, moves) / weight.sum()
+        if np.abs(move).max() > 1e-7:
+            rig.move(name, control.position + move)
 
 
 # --- Outlines: the profile from the side, the lower face from the front -----------
@@ -141,9 +260,15 @@ THROAT = "throat"  # at the end of the profile, where the line under the chin me
 JAW = ("jaw corner", "jaw side", "jaw front", "chin side")
 # What the outlines set: (control, axis). Depth along the profile; the width of
 # the lower face and the height of the bottom of the chin from the front.
-FITTED = [(n, 2) for n in MIDLINE] + [("chin bottom", 1)] + [(n, 0) for n in JAW]
-PROFILE_LATITUDES = np.linspace(40, -115, 311)  # degrees, of the samples on the midline
+# The skull: the crown's height and the back's depth along the profile, the
+# width of the sides along the outline from the front.
+SKULL_FITTED = [("crown", 1), ("back top", 2), ("back", 2), ("nape", 2),
+                ("head side", 0), ("side top", 0), ("below ear", 0)]
+FITTED = [(n, 2) for n in MIDLINE] + [("chin bottom", 1)] + [(n, 0) for n in JAW] + SKULL_FITTED
+PROFILE_LATITUDES = np.linspace(200, -115, 631)  # degrees, of the samples on the midline: nape to throat
 GRID = (np.linspace(-85, 10, 191), np.linspace(-2, 150, 153))  # latitude, longitude
+TOP_GRID = (np.linspace(10.5, 89.5, 159), GRID[1])  # above the face: the head sphere, for showing
+SHOWN_LATITUDES = np.linspace(200, -115, 631)  # the midline from the back of the neck to the throat
 EDGE_BAND = 0.01  # world units, for telling the outer edge of the outline
 CHIN_LONGITUDE = 30  # degrees: the line under the chin is looked for this far round
 OUTLINE_REACH = 8  # pixels: farther from the drawn jaw, a contour is not the outline
@@ -156,12 +281,12 @@ def _dense(chain, to_world):
     return np.array([to_world(*p) for p in pixels])
 
 
-def _sphere_grid():
-    lat, lon = np.radians(np.meshgrid(*GRID, indexing="ij"))
+def _sphere_grid(grid=GRID):
+    lat, lon = np.radians(np.meshgrid(*grid, indexing="ij"))
     return np.stack([np.cos(lat) * np.sin(lon), np.sin(lat), np.cos(lat) * np.cos(lon)], axis=-1)
 
 
-def _contour(positions, weights):
+def _contour(positions, weights, outer_only=True, every=False):
     """Where the face, seen from the front, turns away: from the surface on the
     grid ((rows, columns, 3) positions and (rows, columns, handles) weights),
     the outermost such point of each row (going round the side) and the lowest
@@ -186,11 +311,13 @@ def _contour(positions, weights):
                 continue
             t = (a[k] / (a[k] - a[k + 1]))[:, None]
             p = p_all[line][k] + t * (p_all[line][k + 1] - p_all[line][k])
-            best = pick(p)
-            w = w_all[line][k[best]] + t[best] * (w_all[line][k[best] + 1] - w_all[line][k[best]])
-            found_p.append(p[best])
-            found_w.append(w)
+            for best in (range(len(k)) if every else [pick(p)]):  # every: all its turns, not one
+                w = w_all[line][k[best]] + t[best] * (w_all[line][k[best] + 1] - w_all[line][k[best]])
+                found_p.append(p[best])
+                found_w.append(w)
     p, w = np.array(found_p), np.array(found_w)
+    if not outer_only:
+        return p, w
     # Only the outer edge: the widest point near its height, or the lowest
     # near its distance from the midline. (A row can turn away inside the face
     # where its outer part runs on under another row.)
@@ -229,6 +356,9 @@ def outline_residuals(rig, lines, head, offsets=None, cache=None):
         grid = _sphere_grid()
         cache["grid"] = grid
         cache["grid_w"] = rig.weights(grid.reshape(-1, 3)).reshape(grid.shape[:2] + (len(handles),))
+        top = _sphere_grid(TOP_GRID)
+        cache["top"] = top
+        cache["top_w"] = rig.weights(top.reshape(-1, 3)).reshape(top.shape[:2] + (len(handles),))
         lat = np.radians(PROFILE_LATITUDES)
         cache["mid"] = np.stack([np.zeros_like(lat), np.sin(lat), np.cos(lat)], axis=-1)
         cache["mid_w"] = rig.weights(cache["mid"])
@@ -258,9 +388,21 @@ def outline_residuals(rig, lines, head, offsets=None, cache=None):
     c, cw = _contour(grid_p, cache["grid_w"])
     q, n, inside = _against(c, jaw, [0, 1])
     across = np.einsum("vk,vk->v", c[:, :2] - q, n)
-    use = inside & (np.abs(across) < OUTLINE_REACH / (head.radius * ROW_SCALE)) & (c[:, 0] > 0)
+    eyes = _dense(lines["eye"], lambda x, r: head.front_to_world(FRONT_AXIS + x, r))
+    below_eyes = c[:, 1] < eyes[:, 1].min()
+    use = inside & (np.abs(across) < OUTLINE_REACH / (head.radius * ROW_SCALE)) & (c[:, 0] > 0) & below_eyes
     residuals.append(across[use])
     rows.append((cw[use], n[use], {0: 0, 1: 1}))
+    # Above the eyes, the skull: its outline from the front, on both grids.
+    top_p = cache["top"] + np.einsum("ijh,hk->ijk", cache["top_w"], offsets)
+    for c, cw in (_contour(grid_p, cache["grid_w"], outer_only=False, every=True),
+                  _contour(top_p, cache["top_w"], outer_only=False, every=True)):
+        q, n, inside = _against(c, jaw, [0, 1])
+        across = np.einsum("vk,vk->v", c[:, :2] - q, n)
+        use = inside & (np.abs(across) < OUTLINE_REACH / (head.radius * ROW_SCALE)) & (c[:, 0] > 0) & \
+            (c[:, 1] > eyes[:, 1].max())
+        residuals.append(across[use])
+        rows.append((cw[use], n[use], {0: 0, 1: 1}))
 
     jacobian = []
     for w, normal, axes in rows:
@@ -312,17 +454,44 @@ def mesh_outlines(rig, head):
     the front (front pixels: distance from the axis, row), for showing."""
     from strokes import to_pixels
     surface = rig.surface()
-    lat = np.radians(PROFILE_LATITUDES)
+    lat = np.radians(SHOWN_LATITUDES)
     mid = surface(np.stack([np.zeros_like(lat), np.sin(lat), np.cos(lat)], axis=-1))
     profile = [head.world_to_side(z, y) for z, y in mid[:, [2, 1]]]
-    grid = _sphere_grid()
-    positions = surface(grid.reshape(-1, 3)).reshape(grid.shape)
-    contour, _ = _contour(positions, np.zeros(grid.shape[:2] + (1,)))
+    contours = []
+    # Every turn of each grid line: a line of latitude runs across many rows
+    # under the jaw, and its widest turn may be another row's.
+    for grid_spec, outer_only in ((GRID, True), (TOP_GRID, False)):
+        grid = _sphere_grid(grid_spec)
+        positions = surface(grid.reshape(-1, 3)).reshape(grid.shape)
+        contours.append(_contour(positions, np.zeros(grid.shape[:2] + (1,)), outer_only, every=True)[0])
+    # Of the face: only the widest at each height (not the line under the
+    # chin, or under the jaw, where they lie inside the outline seen from the
+    # front). Above it, the head sphere: all of it, up to the crown.
+    face, top = contours
+    pixel = 1 / (head.radius * ROW_SCALE)
+    same_row = np.abs(face[:, None, 1] - face[None, :, 1]) < 1.2 * pixel
+    widest = np.where(same_row, face[None, :, 0], -np.inf).max(axis=1)
+    contour = np.vstack([face[face[:, 0] >= widest - 1.5 * pixel], top])
     contour = contour[contour[:, 0] > 0]
     # Round the face from the top down to the chin: by the angle seen from a
     # point above the chin, on the axis.
     order = np.argsort(np.arctan2(contour[:, 0], contour[:, 1] + 0.6))
     return to_pixels(contour[order, :2], head).tolist(), profile
+
+
+def mesh_jawline(rig, head, steps=20):
+    """The face along the jaw controls, from the jaw corner to the chin side,
+    in side pixels, for showing over the drawn jawline."""
+    surface = rig.surface()
+    rests = [rig.controls[n].rest for n in JAWLINE]
+    points = []
+    for a, b in zip(rests[:-1], rests[1:]):
+        for t in np.linspace(0, 1, steps, endpoint=False):
+            p = (1 - t) * a + t * b
+            points.append(p / np.linalg.norm(p))
+    points.append(rests[-1])
+    jaw = surface(np.array(points))
+    return [head.world_to_side(z, y) for z, y in jaw[:, [2, 1]]]
 
 
 def locked_axes():
@@ -331,4 +500,6 @@ def locked_axes():
     for name, axis in FITTED:
         locked.setdefault(name, set()).add(axis)
     locked[THROAT] = locked[NOSE] = {1, 2}
+    for name in SIDE_SET:
+        locked.setdefault(name, set()).add(2)
     return locked

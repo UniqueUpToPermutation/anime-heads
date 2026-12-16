@@ -38,6 +38,11 @@ CONTROLS = {
     "chin":         midline_point(-52.7),
     "chin bottom":  midline_point(-57.8),
     "throat":       midline_point(-69),
+    # The skull, set by the profile and the outline from the front
+    "crown":        (0, 1, 0.1),
+    "back top":     (0, 0.6, -0.8),
+    "back":         (0, 0.1, -1),
+    "nape":         (0, -0.3, -0.95),
     # Mirrored pairs
     "eye above":    (0.48, -0.11, 1),
     "temple":       (0.79, -0.35, 0.55),
@@ -55,11 +60,16 @@ CONTROLS = {
     "mouth top side":    lip_point(4),
     "mouth corner":      lip_point(LIP / 2),
     "mouth bottom side": lip_point(LIP - 4),
+    # Beside the corner, on the mouth's outer loop: push it in to purse the lips.
+    "lip side":     lip_point(LIP / 2, 0.10),
     "lower cheek":  POLES["C"],
     "chin side":    (0.18, -1.47, 1),
     "jaw front":    POLES["J"],
     "jaw side":     (0.97, -1.40, 1),
     "jaw corner":   (0.62, -0.91, 0.12),
+    "head side":    (1, 0.05, -0.1),
+    "side top":     (0.6, 0.75, 0.1),
+    "below ear":    (0.75, -0.6, -0.3),
 }
 
 DEFAULT_SMOOTHING = 0.2
@@ -168,4 +178,21 @@ def load_character(path):
             if name not in rig.controls:  # saved before the control was removed
                 continue
             rig.move(name, saved["position"])
+        _place_new(rig, set(rig.controls) - set(data["controls"]))
     return head, rig
+
+
+def _place_new(rig, names):
+    """Controls added since the file was saved start moved like their saved
+    neighbours (and the anchors, which stay still)."""
+    if not names:
+        return
+    saved = [(n, s) for n, s in rig.handles() if n not in names]
+    rest = np.array([rig.controls[n].rest * (s, 1, 1) for n, s in saved])
+    moves = np.array([(rig.controls[n].position - rig.controls[n].rest) * (s, 1, 1) for n, s in saved])
+    still = _anchors(rig.rest_positions())
+    rest, moves = np.vstack([rest, still]), np.vstack([moves, np.zeros_like(still)])
+    for name in names:
+        control = rig.controls[name]
+        weight = 1 / np.maximum(np.linalg.norm(rest - control.rest, axis=1), 1e-3) ** 3
+        rig.move(name, control.rest + np.einsum("s,sk->k", weight, moves) / weight.sum())

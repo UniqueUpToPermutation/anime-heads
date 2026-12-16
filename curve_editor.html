@@ -41,7 +41,7 @@
   <h2>Show</h2>
   <label><input type="checkbox" id="showFill" checked> filled shapes</label>
   <label><input type="checkbox" id="showOpening" checked> the mesh (pink)</label>
-  <label><input type="checkbox" id="showDrawing" checked> drawing</label>
+  <label><input type="checkbox" id="showDrawing" checked> reference (the viewer's model, or the drawing)</label>
   <button id="resetView">Reset view</button>
   <button id="undo">Undo</button>
 
@@ -61,9 +61,12 @@
     <p>The lines are cut off where they lie over the eye, so the lash line can simply overlap the eye's outline.</p>
     <p><b>mouth</b> is the outline of the mouth opening. Edit its right half; the left half mirrors it. Its two squares on the axis are the middle of the lips and stay on the axis; its rightmost square is the corner of the mouth.</p>
     <p>The pink tick on the axis is where the mesh's nose tip is seen from the front.</p>
-    <p><b>jaw</b> is the outline of the lower face, right half (the left mirrors it): from the side of the face down to the chin, which stays on the axis. It sets how wide the cheeks, jaw and chin are.</p>
+    <p><b>jaw</b> is the outline of the whole head from the front, right half (the left mirrors it): from the crown down the side to the chin; both ends stay on the axis. Below the eyes it sets how wide the cheeks, jaw and chin are; above, how wide the head is.</p>
     <p><b>Side</b></p>
-    <p><b>profile</b> is the face's outline from the side, from the forehead to the throat. It sets how far the brow, nose, lips and chin stick out. Its front-most point above the mouth is the tip of the nose, height and all; other heights come from the front.</p>
+    <p><b>profile</b> is the head's outline from the side, from the back of the neck over the crown and down the face to the throat. It sets how far the brow, nose, lips and chin stick out, and the shape of the crown and the back of the head. Its front-most point above the mouth is the tip of the nose, height and all; other heights come from the front.</p>
+    <p><b>eye side</b> is the eye opening seen from the side. Its front-most square is the inner corner, its back-most the outer corner. It sets how deep each part of the lids is (the height comes from the front).</p>
+    <p><b>mouth side</b> is the line between the lips seen from the side, from the middle of the lips back to the corner of the mouth. It sets how far back the mouth's sides and corners are.</p>
+    <p><b>jawline</b> is the lower edge of the jaw seen from the side, from below the ear to the chin. It sets how far back the jaw reaches at each height.</p>
     <p>All these place the viewer's controls under them; there, only what the drawing does not say can be changed.</p>
   </div>
 </div>
@@ -73,10 +76,11 @@
 "use strict";
 const COLORS = { lash: "#1a1210", crease: "#8a6a60", eyebrow: "#4a3028" };  // filled shapes
 const OUTLINE = { lash: "#ff4040", crease: "#40c0ff", eyebrow: "#ffb020", eye: "#30e080", mouth: "#b070ff",
-                  nose: "#00e0e0", jaw: "#ffe040", profile: "#ffe040" };
+                  nose: "#00e0e0", jaw: "#ffe040", profile: "#ffe040",
+                  "eye side": "#30e080", "mouth side": "#b070ff", jawline: "#ff9040" };
 const SYMMETRIC = { mouth: true };  // a closed loop whose second half mirrors the first
-const MIRRORED = { jaw: true };     // an open chain ending on the axis, shown mirrored too
-const VIEW_OF = { profile: "side" };  // all others are over the front drawing
+const MIRRORED = { jaw: true };     // an open chain from the axis to the axis, shown mirrored too
+let VIEW_OF = { profile: "side" };  // all others are over the front drawing (the viewer says which)
 const HIT = 9;  // screen pixels
 
 const canvas = document.getElementById("c");
@@ -84,6 +88,7 @@ const ctx = canvas.getContext("2d");
 const drawings = { front: new Image(), side: new Image() };
 let axis = 0, sideOrigin = [0, 0], closed = [], points = [], open = [], lines = {}, mesh = {};
 let shown = "front";
+let picture = { version: 0, scale: 1 };  // under the curves: the drawings, or pictures of the reference model
 let current = { front: "lash", side: "profile" };
 let views = { front: null, side: null };  // screen = (image - view.xy) * zoom
 let view = { x: 0, y: 0, zoom: 1 };
@@ -184,7 +189,7 @@ function mirrorShape(n, rightCount = half(n)) {
 function tidy(n) {
   share(n);
   if (SYMMETRIC[n]) mirrorShape(n);
-  if (MIRRORED[n]) { const loop = lines[n]; loop[loop.length - 1].points[3][0] = axis; }
+  if (MIRRORED[n]) { const loop = lines[n]; loop[0].points[0][0] = axis; loop[loop.length - 1].points[3][0] = axis; }
 }
 function tidyAll() { for (const n of chains()) tidy(n); }
 function editable(n) {
@@ -272,9 +277,9 @@ function draw() {
   ctx.clearRect(0, 0, r.width, r.height);
   const drawing = drawings[shown];
   if (document.getElementById("showDrawing").checked && drawing.complete) {
-    ctx.imageSmoothingEnabled = false;
     const p = S([0, 0]);
-    ctx.drawImage(drawing, p[0], p[1], drawing.width * view.zoom, drawing.height * view.zoom);
+    ctx.imageSmoothingEnabled = picture.scale > 1;
+    ctx.drawImage(drawing, p[0], p[1], drawing.width / picture.scale * view.zoom, drawing.height / picture.scale * view.zoom);
   }
   if (!closed.length) return;
   for (const n of here(chains())) {
@@ -303,11 +308,16 @@ function draw() {
         ctx.beginPath(); ctx.moveTo(s[0] - 8, s[1]); ctx.lineTo(s[0] + 8, s[1]);
         ctx.strokeStyle = "#ff3cc8"; ctx.lineWidth = 1.5; ctx.stroke();
       }
-    } else if (mesh.profile) polyline(mesh.profile, false);
+    } else {
+      if (mesh.profile) polyline(mesh.profile, false);
+      if (mesh.eyeSide) polyline(mesh.eyeSide, true);
+      if (mesh.mouthSide) polyline(mesh.mouthSide, false);
+      if (mesh.jawline) polyline(mesh.jawline, false);
+    }
   }
   if (shown === "front") {
     // The axis, and the points on it.
-    const top = S([axis, 0]), bottom = S([axis, drawing.height || 1000]);
+    const top = S([axis, 0]), bottom = S([axis, drawing.height / picture.scale || 1000]);
     ctx.beginPath(); ctx.moveTo(top[0], top[1]); ctx.lineTo(bottom[0], bottom[1]);
     ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]);
   }
@@ -410,6 +420,8 @@ window.addEventListener("mousemove", e => {
         }
       } else if ((e.altKey || drag.alt) && MIRRORED[n] && i === 2 && k === m - 1) {
         c[2][1] = c[3][1];  // smooth across the axis: level
+      } else if ((e.altKey || drag.alt) && MIRRORED[n] && i === 1 && k === 0) {
+        c[1][1] = c[0][1];
       }
     }
     tidy(n);
@@ -469,10 +481,22 @@ window.addEventListener("resize", resize);
 async function pollMesh() {
   try {
     const data = await (await fetch("/mesh")).json();
+    if (data.picture && data.picture.version !== picture.version) {  // the reference model changed
+      const next = data.picture;
+      let loaded = 0;
+      for (const v of ["front", "side"]) {
+        const img = new Image();
+        img.onload = () => { drawings[v] = img; if (++loaded === 2) { picture = next; draw(); } };
+        img.src = `/drawing.png?view=${v}&v=${next.version}`;
+      }
+    }
     const front = ([x, r]) => [x + axis, r], side = ([x, r]) => [x - sideOrigin[0], r - sideOrigin[1]];
     mesh = { eye: data.eye && data.eye.map(front), mouth: data.mouth && data.mouth.map(front),
              jaw: data.jaw && data.jaw.map(front), nose: data.nose && front(data.nose),
-             profile: data.profile && data.profile.map(side) };
+             profile: data.profile && data.profile.map(side),
+             eyeSide: data["eye side"] && data["eye side"].map(side),
+             mouthSide: data["mouth side"] && data["mouth side"].map(side),
+             jawline: data.jawline && data.jawline.map(side) };
     draw();
   } catch (e) { /* the viewer is closed */ }
 }
@@ -480,12 +504,14 @@ async function start() {
   const data = await (await fetch("/curves")).json();
   axis = data.axis; sideOrigin = data.side_origin;
   closed = data.names; points = data.points; open = data.open;
+  if (data.side) VIEW_OF = Object.fromEntries(data.side.map(n => [n, "side"]));
   lines = toImage(data.lines);
   tidyAll();
+  try { picture = (await (await fetch("/mesh")).json()).picture || picture; } catch (e) { /* closed */ }
   let loaded = 0;
   for (const v of ["front", "side"]) {
     drawings[v].onload = () => { if (++loaded === 2) { resize(); resetView(); } };
-    drawings[v].src = "/drawing.png?view=" + v;
+    drawings[v].src = `/drawing.png?view=${v}&v=${picture.version}`;
   }
   status("Loaded curves.json");
   sidebar();

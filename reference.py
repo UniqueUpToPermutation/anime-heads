@@ -32,11 +32,15 @@ IRIS = (32.5, 135.0, 8.7)
 # The shapes the face is made from are kept in curves.json, which the curve
 # editor writes. Over the front drawing: the lines round the right eye (lash
 # line, crease, eyebrow), the outlines of the eye and mouth openings, and the
-# outline of the right half of the lower face (jaw), from
-# the side of the face down to the chin on the axis. Over the side drawing:
-# the profile, from the forehead down to the throat. Each shape is a chain of
-# cubic Bezier curves, each curve starting where the one before it ends; all
-# but the profile are closed loops. Front control points are (distance from
+# outline of the right half of the head seen from the front (jaw), from the
+# crown down the side to the chin, both on the axis. Over the side drawing:
+# the head's outline from the side (profile), from the back of the neck over
+# the crown and down the face to the throat; the eye opening seen from the
+# side (eye side); the line between the lips from the middle back to the
+# corner (mouth side); and the jaw's lower edge from below the ear to the chin
+# (jawline). Each shape is a chain of cubic Bezier curves, each curve starting
+# where the one before it ends; the eye, mouth, lines and eye side are closed
+# loops, the rest open chains. Front control points are (distance from
 # FRONT_AXIS, row); side ones are (x, row) in references/reference-crop.png. The eye's
 # corners are the leftmost and rightmost points where its curves meet. The
 # lines are cut off where they lie over the eye opening.
@@ -45,7 +49,9 @@ LINE_NAMES = ("lash", "crease", "eyebrow")
 OPENING_NAMES = ("eye", "mouth")
 SHAPE_NAMES = LINE_NAMES + OPENING_NAMES
 POINT_NAMES = ()  # single points on the axis: (0, row)
-OPEN_NAMES = ("jaw", "profile")  # open chains; the profile is over the side drawing
+SIDE_LOOPS = ("eye side",)  # closed, over the side drawing
+OPEN_NAMES = ("jaw", "profile", "mouth side", "jawline")  # open chains; all but the jaw over the side drawing
+SIDE_NAMES = ("profile",) + SIDE_LOOPS + ("mouth side", "jawline")
 
 
 def load_lines(path=LINES_PATH):
@@ -64,16 +70,16 @@ def check_lines(lines):
     pixels. The mouth is symmetric: it starts at the middle of the upper lip,
     its first half runs round the right corner to the middle of the lower lip,
     and its second half is the mirror image of the first."""
-    names = SHAPE_NAMES + POINT_NAMES + OPEN_NAMES
+    names = SHAPE_NAMES + SIDE_LOOPS + POINT_NAMES + OPEN_NAMES
     if set(lines) != set(names):
         raise ValueError(f"expected the shapes {names}")
     for name in POINT_NAMES:
         point = np.asarray(lines[name], float)
         if point.shape != (2,) or not np.isfinite(point).all() or point[0] != 0:
             raise ValueError(f"{name}: needs a point (0, row) on the axis")
-    for name in SHAPE_NAMES + OPEN_NAMES:
+    for name in SHAPE_NAMES + SIDE_LOOPS + OPEN_NAMES:
         loop = lines[name]
-        closed = name in SHAPE_NAMES
+        closed = name not in OPEN_NAMES
         if len(loop) < (2 if closed else 1):
             raise ValueError(f"{name}: needs more curves")
         for i, curve in enumerate(loop):
@@ -96,13 +102,15 @@ def check_lines(lines):
         raise ValueError("mouth: the first half must lie right of the axis")
     if abs(lines["jaw"][-1]["points"][3][0]) > 1e-3:
         raise ValueError("jaw: must end at the chin, on the axis")
+    if abs(lines["jaw"][0]["points"][0][0]) > 1e-3:
+        raise ValueError("jaw: must start at the crown, on the axis")
 
 
 def save_lines(lines, path=LINES_PATH):
     """Writes the shapes, one curve to a line of the file."""
     check_lines(lines)
     shapes = []
-    for name in SHAPE_NAMES + OPEN_NAMES:
+    for name in SHAPE_NAMES + SIDE_LOOPS + OPEN_NAMES:
         curves = ",\n".join("    " + json.dumps({"points": [[round(float(v), 3) for v in p] for p in c["points"]]})
                             for c in lines[name])
         shapes.append(f'  "{name}": [\n{curves}\n  ]')

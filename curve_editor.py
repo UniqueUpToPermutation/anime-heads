@@ -11,6 +11,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
@@ -32,7 +33,18 @@ class CurveEditor:
             buffer = io.BytesIO()
             Image.open(reference.IMAGE_PATH).convert("RGB").crop(box).save(buffer, "PNG")
             self._drawings[view] = buffer.getvalue()
+        self._shown = dict(self._drawings)  # what the page shows: the drawings or the model
+        self._picture_scale = 1  # picture pixels per drawing pixel
+        self._picture_version = 0
         self._server = None
+
+    def show_pictures(self, pictures, scale):
+        """Show these PNG pictures ({view: bytes}, `scale` pixels per drawing
+        pixel) under the curves instead of the drawings; None: the drawings."""
+        with self._lock:
+            self._shown = pictures or dict(self._drawings)
+            self._picture_scale = scale if pictures else 1
+            self._picture_version += 1
 
     @property
     def url(self):
@@ -71,14 +83,20 @@ class CurveEditor:
             def do_GET(self):
                 if self.path == "/":
                     self.send(PAGE_PATH.read_bytes(), "text/html; charset=utf-8")
-                elif self.path in ("/drawing.png?view=front", "/drawing.png?view=side"):
-                    self.send(editor._drawings[self.path.split("=")[1]], "image/png")
+                elif self.path.startswith("/drawing.png?"):
+                    view = parse_qs(urlparse(self.path).query).get("view", [""])[0]
+                    if view not in editor._shown:
+                        self.send(b"not found", "text/plain", 404)
+                        return
+                    self.send(editor._shown[view], "image/png")
                 elif self.path == "/curves":
-                    self.send_json({"axis": reference.FRONT_AXIS, "names": reference.SHAPE_NAMES,
+                    self.send_json({"axis": reference.FRONT_AXIS, "names": reference.SHAPE_NAMES + reference.SIDE_LOOPS,
                                     "points": reference.POINT_NAMES, "open": reference.OPEN_NAMES,
-                                    "side_origin": reference.SIDE_CROP[:2], "lines": reference.load_lines()})
+                                    "side_origin": reference.SIDE_CROP[:2], "side": reference.SIDE_NAMES,
+                                    "lines": reference.load_lines()})
                 elif self.path == "/mesh":
-                    self.send_json(editor.mesh)
+                    self.send_json({**editor.mesh, "picture": {"version": editor._picture_version,
+                                                               "scale": editor._picture_scale}})
                 else:
                     self.send(b"not found", "text/plain", 404)
 

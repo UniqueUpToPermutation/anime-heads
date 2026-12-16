@@ -5,3 +5,4 @@ imgui.ini
 .polyscope.ini
 .DS_Store
 references/
+experiments/*/out/
