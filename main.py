@@ -7,9 +7,12 @@ reference model.
 
 The head is the age 16 reference's mesh layout: the vertices on the feature
 lines (head_lines.py) go where the lines are, and the rest are filled in
-smoothly from the head sphere (head_fill.py). The centre line, the outer eye
-loops and the jaw lines come from the drawing: "Drawing" opens it in the browser, and the
-head follows every edit. The other lines are still the reference's own.
+smoothly from the head sphere (head_fill.py). The lines come from the drawing:
+"Drawing" opens it in the browser, and the head follows every edit. The eyes
+(eyes.py) are eyeballs fitted to the eye openings, painted with the drawn
+iris, with the drawn lash lines, creases and eyebrows laid on the skin. The
+neck (neck.py) is the reference's mesh, filled with the head (head_fill.py).
+"Curves" shows or hides each drawn curve.
 """
 import argparse
 import webbrowser
@@ -19,9 +22,9 @@ import numpy as np
 import polyscope as ps
 import polyscope.imgui as imgui
 
-import head_fill
-import head_lines
 import drawing
+import eyes
+import head_fill
 from models import COLORS, Overlay
 from window import bring_to_front
 
@@ -53,14 +56,25 @@ SOURCES = {
     "point": ("from the reference (cheek point)", (0.1, 0.65, 0.95)),
     "lid curve": ("generated: lid curves", (0.9, 0.1, 0.8)),
     "eye opening": ("generated: from the outer eye loop", (0.1, 0.75, 0.3)),
+    "ear": ("the reference ear, on your ear loop and handles", (0.55, 0.35, 0.15)),
     "fill": ("generated: fill", (0.85, 0.85, 0.8)),
 }
+
+
+def hex_colour(h):
+    h = h.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
 
 
 class Viewer:
     def __init__(self):
         self.opacity = 1.0
         self.show_lines = True
+        self.look_right = 0.0
+        self.look_up = 0.0
+        self.texture_key = None
         self.show_error = False
         self.show_source = False
         self.editor = None
@@ -78,16 +92,42 @@ class Viewer:
 
         self.head = head_fill.FilledHead()
         h = self.head
-        self.mesh = ps.register_surface_mesh("head", h.skin.V, h.faces)
+        # The head and the neck (neck.py) as one mesh, so the shading runs on across the seam:
+        # the neck's vertices below its top ring follow the head's; its top ring is the head's edge.
+        self.neck, below = h.neck, h.neck_below
+        self.neck_below = below
+        self.all_faces = h.faces + [h.neck_number[f].tolist() for f in self.neck.faces]  # head and neck
+        self.mesh = ps.register_surface_mesh("head", np.vstack([h.skin.V, self.neck.rest[below]]), self.all_faces)
         self.mesh.set_color(SKIN_COLOR)
         self.mesh.set_smooth_shade(True)
         self.mesh.set_edge_width(1.0)
-        # Each line, with its mirror image for those found on one side.
-        self.line_paths = {}
-        for name, path in h.lines.items():
-            self.line_paths[name] = path
-            if name in head_lines.SIDES:
-                self.line_paths[name + " (left)"] = h.mirror[path].tolist()
+        # Each drawn curve's vertices (right side; the left is the mirror image).
+        self.curve_paths = {}
+        for shape, kind in drawing.SHAPES.items():
+            if kind.get("free"):
+                continue
+            line, _ = drawing.reference_line(h.skin, h.lines, h.marks, shape)
+            self.curve_paths[shape] = list(line) + ([line[0]] if kind["closed"] else [])
+        ring = list(dict.fromkeys(h.lines["eye"]))
+        self.eye_rim = ring
+        self.curve_paths["eye opening"] = ring + ring[:1]
+        self.curve_colours = {name: hex_colour(c) for name, c in drawing.COLOURS.items()}
+        self.curve_colours["eye opening"] = (0.1, 0.75, 0.3)
+        # Toggled in the Curves panel: the curves, the eye strokes and the eyeballs.
+        self.visible = {name: True for name in list(self.curve_paths) + list(eyes.STROKES) + ["eyeballs"]}
+        self.head_triangles = np.array([(f[0], f[k], f[k + 1]) for f in h.faces for k in range(1, len(f) - 1)])
+        one = eyes.eyeball_faces()
+        self.ball_size = len(eyes.eyeball_uv())
+        self.eyeballs = ps.register_surface_mesh(
+            "eyeballs", np.zeros((2 * self.ball_size, 3)), one + [[i + self.ball_size for i in f] for f in one])
+        self.eyeballs.set_material("flat")
+        uv = eyes.eyeball_uv()
+        self.eyeballs.add_parameterization_quantity("uv", np.vstack([uv, uv]), defined_on="vertices")
+        n = len(ring)
+        lid = eyes.lid_faces(n)
+        self.lids = ps.register_surface_mesh("eyelids", np.zeros((6 * n, 3)), lid + [[i + 3 * n for i in f] for f in lid])
+        self.lids.set_color(SKIN_COLOR)
+        self.lids.set_smooth_shade(True)
         self.drawing_stamp = None
         self.follow_drawing(force=True)
         self.model = Overlay(DEFAULT_MODEL)
@@ -105,39 +145,87 @@ class Viewer:
         self.drawing_stamp = stamp
         h = self.head
         try:
-            targets = h.targets(drawing.load(h.skin, h.lines, h.marks))
+            self.drawing = drawing.load(h.skin, h.lines, h.marks)
+            targets = h.targets(self.drawing)
         except (ValueError, KeyError) as e:
             self.status = f"drawing not used: {e}"
             return
         self.status = ""
         self.targets = targets
         self.X = h.build(targets)
-        self.source = h.sources(drawing.load(h.skin, h.lines, h.marks))
+        self.source = h.sources(self.drawing)
         self.update_shape()
+
+    def outline(self, shape):
+        A = self.drawing[shape]["anchors"]
+        return drawing.sample(A, 0, len(A), per=24)
+
+    def update_eyes(self):
+        """The eyeballs and lids from the eye openings, and the strokes laid on the skin."""
+        X = self.X
+        normals = vertex_normals(X, self.head.faces)
+        rim = X[self.eye_rim]
+        centre, iris_x, iris_y = eyes.iris_size(self.outline("iris"))
+        balls = eyes.eyeballs(rim, centre, self.look_right, self.look_up)
+        self.eyeballs.update_vertex_positions(np.vstack([eyes.eyeball_vertices(e, max(iris_x, iris_y)) for e in balls]))
+        key = (round(balls[0].radius, 3), round(iris_x, 3), round(iris_y, 3))
+        if key != self.texture_key:
+            self.texture_key = key
+            self.eyeballs.add_color_quantity("paint", eyes.eyeball_texture(balls[0].radius, iris_x, iris_y),
+                                             defined_on="texture", param_name="uv", enabled=True)
+        self.eyeballs.set_enabled(self.visible["eyeballs"])
+        left_rim = rim * (-1, 1, 1)
+        self.lids.update_vertex_positions(np.vstack([eyes.lid_vertices(rim, balls[0]),
+                                                     eyes.lid_vertices(left_rim, balls[1])]))
+        self.lids.set_transparency(self.opacity)
+        for name in eyes.STROKES:
+            if name == "lash":
+                base, top = drawing.lash_outline(self.drawing)
+                P, tris = eyes.lash_strip(base, top, X, self.head_triangles, balls, normals)
+            else:
+                pts, tris = eyes.fill_outline(self.outline(name), hole=rim)
+                P = eyes.onto_front(pts, X, self.head_triangles, balls, normals)
+            n = len(P)
+            mesh = ps.register_surface_mesh(f"eye lines / {name}", np.vstack([P, P * (-1, 1, 1)]),
+                                            np.vstack([tris, tris[:, ::-1] + n]))
+            mesh.set_color(eyes.STROKE_COLORS[name])
+            mesh.set_material("flat")
+            mesh.set_enabled(self.visible[name])
 
     def update_shape(self):
         h, X = self.head, self.X
-        self.mesh.update_vertex_positions(X)
+        neck_at = h.neck_positions[self.neck_below]
+        self.mesh.update_vertex_positions(np.vstack([X, neck_at]))
         self.mesh.set_transparency(self.opacity)
-        error = np.linalg.norm(X - h.skin.V, axis=1) * PX
+        error = np.r_[np.linalg.norm(X - h.skin.V, axis=1),
+                      np.linalg.norm(neck_at - self.neck.rest[self.neck_below], axis=1)] * PX
         self.mesh.add_scalar_quantity("distance from the reference (px)", error, enabled=self.show_error,
                                       cmap="reds", vminmax=(0.0, FULL_ERROR))
         normals = vertex_normals(X, h.faces)
-        shown = np.flatnonzero(h.keep)
+        shown = np.flatnonzero(h.shown)
         dots = ps.register_point_cloud("where vertices come from", X[shown] + normals[shown] * LINE_LIFT)
         dots.add_color_quantity("source", np.array([SOURCES[k][1] for k in self.source[shown]]), enabled=True)
         dots.set_radius(0.007, relative=False)
         dots.set_enabled(self.show_source)
         if not self.show_error:
-            self.mesh.add_color_quantity("skin", np.tile(SKIN_COLOR, (len(X), 1)), enabled=True)
-        normals = vertex_normals(X, h.faces)
-        for name, path in self.line_paths.items():
-            P = X[path] + normals[path] * LINE_LIFT
-            colour = head_lines.COLOURS.get(name.replace(" (left)", ""), (0.2, 0.2, 0.2))
-            curve = ps.register_curve_network(f"lines / {name}", P, "line")
-            curve.set_color(colour)
-            curve.set_radius(0.004, relative=False)
-            curve.set_enabled(self.show_lines)
+            self.mesh.add_color_quantity("skin", np.tile(SKIN_COLOR, (len(error), 1)), enabled=True)
+        Xall = np.vstack([X, neck_at])  # the head, then the neck below the seam
+        normals = vertex_normals(Xall, self.all_faces)
+        for name, path in self.curve_paths.items():
+            on = self.show_lines and self.visible[name]
+            for side, ids in (("", path), (" (left)", h.mirror_all[path].tolist())):
+                if side and all(abs(v) < 1e-6 for v in h.neck.points(path, h.skin)[:, 0]):
+                    continue  # on the centre line: its own mirror image
+                P = Xall[ids] + normals[ids] * LINE_LIFT
+                if len(ids) == 1:
+                    curve = ps.register_point_cloud(f"curves / {name}{side}", P)
+                    curve.set_radius(0.01, relative=False)
+                else:
+                    curve = ps.register_curve_network(f"curves / {name}{side}", P, "line")
+                    curve.set_radius(0.004, relative=False)
+                curve.set_color(self.curve_colours.get(name, (0.2, 0.2, 0.2)))
+                curve.set_enabled(on)
+        self.update_eyes()
 
     def look(self, view):
         camera, target, fov = VIEWS[view]
@@ -163,7 +251,7 @@ class Viewer:
                 self.editor = drawing.Editor(self.head.skin, self.head.lines, self.head.marks)
             webbrowser.open(self.editor.start())
         imgui.SameLine()
-        imgui.Text("the profile, eye, jaw, nose and lips, in the browser")
+        imgui.Text("every curve, in the browser")
         if self.status:
             imgui.TextColored((0.8, 0.1, 0.1, 1.0), self.status)
         self.follow_drawing()
@@ -180,6 +268,34 @@ class Viewer:
                 imgui.TextColored((*colour, 1.0), "  \u25a0 " + label)
         if changed or c1 or c2 or c3:
             self.update_shape()
+
+        imgui.Separator()
+        imgui.Text("Eyes")
+        c1, self.look_right = imgui.SliderFloat("look right", self.look_right, -30.0, 30.0)
+        c2, self.look_up = imgui.SliderFloat("look up", self.look_up, -25.0, 25.0)
+        if c1 or c2:
+            self.update_eyes()
+
+        imgui.Separator()
+        if imgui.TreeNode("Curves"):
+            changed = False
+            if imgui.Button("all"):
+                self.visible = {k: True for k in self.visible}; changed = True
+            imgui.SameLine()
+            if imgui.Button("none"):
+                self.visible = {k: False for k in self.visible}; changed = True
+            imgui.SameLine()
+            imgui.Text("(\"only\": show just that one)")
+            for name in self.visible:
+                c, self.visible[name] = imgui.Checkbox(f"{name}##curve", self.visible[name])
+                imgui.SameLine()
+                if imgui.SmallButton(f"only##{name}"):
+                    self.visible = {k: k == name for k in self.visible}; c = True
+                changed |= c
+            if changed:
+                self.show_lines = True
+                self.update_shape()
+            imgui.TreePop()
 
         self.model.ui()
 

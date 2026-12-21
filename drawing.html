@@ -13,32 +13,52 @@
   #status.error { color: #b00; }
   #help { margin-left: auto; color: #777; overflow: hidden; text-overflow: ellipsis; }
   canvas { position: fixed; top: 37px; left: 0; display: block; }
+  #curves { position: fixed; top: 46px; right: 10px; background: rgba(255,255,255,0.93); border: 1px solid #ccc;
+            border-radius: 4px; padding: 6px 10px; z-index: 2; max-height: calc(100% - 70px); overflow-y: auto; }
+  #curves.closed .list { display: none; }
+  #curves .title { font-weight: 600; cursor: pointer; user-select: none; }
+  #curves .row { display: flex; align-items: center; gap: 6px; white-space: nowrap; line-height: 20px; }
+  #curves .swatch { width: 14px; height: 3px; display: inline-block; }
+  #curves .only { color: #1565c0; cursor: pointer; font-size: 11px; margin-left: auto; padding-left: 8px; }
+  #curves .links span { color: #1565c0; cursor: pointer; margin-right: 10px; }
 </style>
 </head>
 <body>
 <div id="bar">
   <button id="tab-side" class="on">Side</button>
   <button id="tab-front">Front</button>
+  <button id="tab-back">Back</button>
+  <button id="tab-top">Top</button>
+  <button id="tab-bottom">Bottom</button>
   <span>|</span>
   <button id="undo">Undo</button>
   <button id="redo">Redo</button>
-  <button id="reset">Reset to the reference</button>
+  <button id="addmode">Add points</button>
+  <button id="delpt">Remove point</button>
+  <button id="corner">Corner / smooth</button>
+  <button id="resetshape">Reset shape</button>
+  <button id="reset">Reset all</button>
   <label><input type="checkbox" id="showref" checked> reference lines</label>
   <label><input type="checkbox" id="showverts" checked> vertices</label>
   <span id="status">loading…</span>
-  <span id="help">drag points · double-click a curve: add a point · double-click a point: corner / smooth ·
-    select + Delete: remove · scroll: zoom · drag empty space: pan</span>
+  <span id="help">drag points (side view: the profile and jaw freely, everything else in depth only; top and bottom views: depth only) · double-click a curve (or "Add points"): add a point · double-click a point: remove it ·
+    select + Delete: remove · shift-drag: box select (one curve) · cmd/ctrl-click a point or cmd/ctrl-drag a box: add to or take from the selection · then drag or Delete them together · lash ends: drag along the eye · ear handles (diamonds): drag to move; select, then drag the arm's end to turn and scale; double-click: reset ·
+    scroll: zoom · drag empty space: pan</span>
 </div>
 <canvas id="c"></canvas>
+<div id="curves"><div class="title" id="curves-title">Curves ▾</div><div class="list" id="curves-list"></div></div>
 <script>
 "use strict";
 const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
 const statusEl = document.getElementById("status");
-const COLOURS = { profile: "#d22", eye: "#1a8a4a", jaw: "#8e24aa", nose: "#00897b", lips: "#e65100", mouth: "#c2185b" };
-const pictures = { side: new Image(), front: new Image() };
+let COLOURS = {};  // from the server (drawing.py)
+const pictures = { side: new Image(), front: new Image(), back: new Image(), top: new Image(), bottom: new Image() };
 let frames = null, shapes = null, reference = {}, vertices = [], drawing = null, pins = {};
+let ear = null;  // { names, base }: the ear handles' places with no offset (the server says)
+let earSel = null;  // the selected ear handle's index
 let view = "side";
-const cams = { side: null, front: null };  // pan and zoom per view: screen = picture * scale + (x, y)
+const VIEWS = ["side", "front", "back", "top", "bottom"];
+const cams = { side: null, front: null, back: null, top: null, bottom: null };  // pan and zoom per view: screen = picture * scale + (x, y)
 let undoStack = [], redoStack = [];
 let selected = null;  // { shape, k }
 let drag = null;
@@ -46,7 +66,7 @@ let drag = null;
 // --- coordinates: world (x, y, z) in head radii -> picture px -> screen px ----------
 function toPic(p, v = view) {
   const f = frames[v];
-  return [f.sign * (p[f.axis] - f.origin) * f.scale, (f.y_top - p[1]) * f.scale];
+  return [f.sign * (p[f.axis] - f.origin) * f.scale, f.vsign * (p[f.vaxis] - f.vorigin) * f.scale];
 }
 function toScreen(p, v = view) {
   const q = toPic(p, v), c = cams[v];
@@ -57,7 +77,7 @@ function fromScreen(s, old, v = view) {  // the two coordinates this view shows;
   const q = [(s[0] - c.x) / c.scale, (s[1] - c.y) / c.scale];
   const p = old.slice();
   p[f.axis] = f.origin + q[0] / (f.sign * f.scale);
-  p[1] = f.y_top - q[1] / f.scale;
+  p[f.vaxis] = f.vorigin + q[1] / (f.vsign * f.scale);
   return p;
 }
 
@@ -88,6 +108,13 @@ function pinEnd(shape, k) {
   return null;
 }
 const pinned = (shape, k) => pinEnd(shape, k) !== null;
+// In the side view, shapes also drawn from the front or back move in depth only, except these, which
+// move freely there too (the jaw's height reads best from the side).
+const SIDE_FREE = new Set(["jaw"]);
+const depthOnly = shape => view === "side" && !SIDE_FREE.has(shape) && shapes[shape].views.some(v => v !== "side");
+// The coordinate a move keeps in this view, or -1: height in the side view (for depthOnly shapes),
+// and across in the top and bottom views (everything there moves in depth only).
+const kept = shape => (view === "top" || view === "bottom") ? 0 : depthOnly(shape) ? 1 : -1;
 function applyPins() {
   if (!drawing) return;
   for (const shape in pins) {
@@ -97,12 +124,43 @@ function applyPins() {
       const a = A(shape)[k], d = e.at.map((v, i) => v - a.at[i]);
       a.at = e.at.slice();
       a[e.key] = e.across ? [Math.abs(a[e.key][0] + d[0]), a.at[1], a.at[2]] : a[e.key].map((v, i) => v + d[i]);
+      if (shapes[shape].closed && a.in) a.in = a.in.map((v, i) => v + d[i]);  // a closed shape's other handle too
     }
   }
 }
 
 const A = shape => drawing[shape].anchors;
-const shown = () => Object.keys(shapes).filter(s => shapes[s].views.includes(view));
+// Curves hidden in the panel: not drawn, and not picked by clicks (kept between visits).
+let hidden = new Set(JSON.parse(localStorage.getItem("hidden curves") || "[]"));
+const shown = () => Object.keys(shapes).filter(s => shapes[s].views.includes(view) && !hidden.has(s));
+function setHidden(h) {
+  hidden = h; localStorage.setItem("hidden curves", JSON.stringify([...hidden]));
+  if (selected && hidden.has(selected.shape)) selected = null;
+  if (hidden.has("ear")) earSel = null;
+  curvesPanel(); draw();
+}
+function curvesPanel() {  // a checkbox per curve in this view, with "only" to show just that one
+  const list = document.getElementById("curves-list");
+  if (!list || !shapes) return;
+  const here = Object.keys(shapes).filter(s => shapes[s].views.includes(view));
+  list.innerHTML = "";
+  const links = document.createElement("div"); links.className = "links";
+  for (const [label, f] of [["all", () => new Set([...hidden].filter(s => !here.includes(s)))],
+                            ["none", () => new Set([...hidden, ...here])]]) {
+    const a = document.createElement("span"); a.textContent = label; a.onclick = () => setHidden(f()); links.appendChild(a);
+  }
+  list.appendChild(links);
+  for (const s of here) {
+    const row = document.createElement("label"); row.className = "row";
+    const box = document.createElement("input"); box.type = "checkbox"; box.checked = !hidden.has(s);
+    box.onchange = () => { const h = new Set(hidden); box.checked ? h.delete(s) : h.add(s); setHidden(h); };
+    const sw = document.createElement("span"); sw.className = "swatch"; sw.style.background = COLOURS[s] || "#333";
+    const name = document.createElement("span"); name.textContent = s;
+    const only = document.createElement("span"); only.className = "only"; only.textContent = "only";
+    only.onclick = e => { e.preventDefault(); setHidden(new Set([...hidden, ...here.filter(x => x !== s)].filter(x => x === s ? false : true))); };
+    row.append(box, sw, name, only); list.appendChild(row);
+  }
+}
 const segCount = shape => shapes[shape].closed ? A(shape).length : A(shape).length - 1;
 function seg(shape, i) {
   const a = A(shape), n = a.length, p = a[i % n], q = a[(i + 1) % n];
@@ -113,6 +171,91 @@ function cubic(p0, p1, p2, p3, t) {
   return [0, 1, 2].map(k => s*s*s*p0[k] + 3*s*s*t*p1[k] + 3*s*t*t*p2[k] + t*t*t*p3[k]);
 }
 
+// --- the lash's ends: on the eye, at a parameter along its chain (segment + place along it) -----
+function eyeAt(t) {
+  const n = A("eye").length, u = ((t % n) + n) % n, i = Math.min(Math.floor(u), n - 1);
+  return cubic(...seg("eye", i), u - i);
+}
+function nearestOnEye(s) {  // the eye parameter nearest the screen point
+  let best = null;
+  for (let i = 0; i < A("eye").length; i++)
+    for (let n = 0; n <= 200; n++) {
+      const q = toScreen(cubic(...seg("eye", i), n / 200)), d = Math.hypot(q[0] - s[0], q[1] - s[1]);
+      if (!best || d < best.d) best = { t: Math.min(i + n / 200, A("eye").length - 1e-6), d };
+    }
+  return best.t;
+}
+function applyLashEnds() {  // keep the lash's ends on the eye, wherever it is drawn
+  for (const shape in shapes) {
+    if (!shapes[shape].on_eye || !drawing[shape]) continue;
+    const a = A(shape), on = drawing[shape]["on eye"];
+    [[0, on[0]], [a.length - 1, on[1]]].forEach(([k, t]) => {
+      const p = eyeAt(t);
+      if (p.some((v, i) => Math.abs(v - a[k].at[i]) > 1e-12)) moveAnchor(shape, k, p);
+    });
+  }
+}
+function eyeSplit(i, t) {  // a point added to the eye in segment i at t: the lash's ends keep their places
+  for (const shape in shapes) {
+    if (!shapes[shape].on_eye || !drawing[shape]) continue;
+    drawing[shape]["on eye"] = drawing[shape]["on eye"].map(p => {
+      const k = Math.floor(p), u = p - k;
+      if (k < i) return p;
+      if (k > i) return p + 1;
+      return u < t ? k + u / t : k + 1 + (u - t) / (1 - t);
+    });
+  }
+}
+function eyeRemoved(j) {  // the eye's point j removed: segments j-1 and j become one
+  const n = A("eye").length + 1;
+  for (const shape in shapes) {
+    if (!shapes[shape].on_eye || !drawing[shape]) continue;
+    drawing[shape]["on eye"] = drawing[shape]["on eye"].map(p => {
+      const k = Math.floor(p), u = p - k, m = n - 1;
+      const prev = (j - 1 + n) % n;
+      let q;
+      if (k === prev) q = prev + u / 2;
+      else if (k === j) q = prev + 0.5 + u / 2;
+      else q = k > j ? p - 1 : p;
+      return ((q % m) + m) % m;
+    });
+  }
+}
+
+// --- ear handles: each a move, a rotation and a scale about its vertex ----------------------
+const ARM = 0.08;  // the arm's length at scale 1, in head radii
+const H = j => drawing["ear handles"][j];
+const earAt = j => ear.base[j].map((v, i) => v + H(j).offset[i]);
+function matVec(M, v) { return M.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]); }
+function matMul(A_, B_) { return A_.map(r => [0, 1, 2].map(c => r[0] * B_[0][c] + r[1] * B_[1][c] + r[2] * B_[2][c])); }
+function rotation(axis, angle) {  // Rodrigues
+  const n = Math.hypot(...axis); if (!n || !angle) return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const [x, y, z] = axis.map(v => v / n), c = Math.cos(angle), s = Math.sin(angle), C = 1 - c;
+  return [[c + x*x*C, x*y*C - z*s, x*z*C + y*s], [y*x*C + z*s, c + y*y*C, y*z*C - x*s], [z*x*C - y*s, z*y*C + x*s, c + z*z*C]];
+}
+function armEnd(j, v = view) {  // along the view's across direction, turned and scaled with the handle
+  const e = [0, 0, 0]; e[frames[v].axis] = ARM * frames[v].sign;
+  const w = matVec(H(j).rot, e).map(x => x * H(j).scale);
+  return earAt(j).map((x, i) => x + w[i]);
+}
+function drawEar() {
+  if (!ear || !shapes.ear.views.includes(view) || hidden.has("ear")) return;
+  ctx.font = "12px -apple-system, system-ui, sans-serif";
+  ear.names.forEach((name, j) => {
+    const s = toScreen(earAt(j));
+    if (earSel === j) {
+      const q = toScreen(armEnd(j));
+      ctx.strokeStyle = "#5c6bc0"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(...s); ctx.lineTo(...q); ctx.stroke();
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(q[0], q[1], 5, 0, 7); ctx.fill(); ctx.stroke();
+    }
+    ctx.fillStyle = earSel === j ? "#ff9800" : "#5c6bc0"; ctx.strokeStyle = "#111"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(s[0], s[1] - 7); ctx.lineTo(s[0] + 7, s[1]); ctx.lineTo(s[0], s[1] + 7); ctx.lineTo(s[0] - 7, s[1]); ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#1a237e"; ctx.fillText(name, s[0] + 10, s[1] - 6);
+  });
+}
+
 // --- drawing --------------------------------------------------------------------------------
 function draw() {
   const r = devicePixelRatio;
@@ -120,6 +263,7 @@ function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!frames || !drawing || !cams[view]) return;
   ctx.setTransform(r, 0, 0, r, 0, 0);
+  applyLashEnds();
   const f = frames[view], c = cams[view];
   ctx.drawImage(pictures[view], c.x, c.y, f.width * c.scale, f.height * c.scale);
 
@@ -168,9 +312,10 @@ function draw() {
   ctx.font = "12px -apple-system, system-ui, sans-serif";
   for (const shape of shown()) {
     A(shape).forEach((a, k) => {
+      if (pinned(shape, k)) return;  // it sits on the shape it is pinned to; not shown
       const s = toScreen(a.at), big = a.mark ? 5 : 4;
-      const isSel = selected && selected.shape === shape && selected.k === k;
-      ctx.fillStyle = isSel ? "#ff9800" : pinned(shape, k) ? "#999" : (a.mark ? "#111" : "#fff");
+      const isSel = (selected && selected.shape === shape && selected.k === k) || multiOf(shape, k);
+      ctx.fillStyle = isSel ? "#ff9800" : (a.mark ? "#111" : "#fff");
       ctx.strokeStyle = "#111"; ctx.lineWidth = 1.5;
       ctx.beginPath();
       if (a.corner) ctx.rect(s[0] - big, s[1] - big, 2 * big, 2 * big);
@@ -179,10 +324,16 @@ function draw() {
       if (a.mark) {
         ctx.fillStyle = "#111";
         const left = shape === "profile" && view === "side";  // labels outside the face
-        const text = pinned(shape, k) ? a.mark + " (on the profile)" : a.mark;
+        const text = a.mark;
         ctx.fillText(text, left ? s[0] - 10 - ctx.measureText(text).width : s[0] + 9, s[1] + 4);
       }
     });
+  }
+  drawEar();
+  if (drag && drag.kind === "box") {  // the box being dragged
+    ctx.strokeStyle = "#1565c0"; ctx.fillStyle = "rgba(21,101,192,0.08)"; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+    const [x0, y0] = drag.start, [x1, y1] = drag.cur;
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0); ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
   }
 }
 
@@ -195,6 +346,10 @@ function neighbours(sel) {
 // --- hit testing --------------------------------------------------------------------------
 function hit(s) {
   const near = (p, r) => { const q = toScreen(p); return Math.hypot(q[0] - s[0], q[1] - s[1]) <= r; };
+  if (ear && shapes.ear.views.includes(view) && !hidden.has("ear")) {  // the ear handles sit on top of everything
+    if (earSel !== null && near(armEnd(earSel), 8)) return { kind: "arm", j: earSel };
+    for (let j = 0; j < ear.names.length; j++) if (near(earAt(j), 8)) return { kind: "ear", j };
+  }
   if (selected && shapes[selected.shape].views.includes(view)) {  // handles sit on top
     for (const k of neighbours(selected)) {
       const a = A(selected.shape)[k];
@@ -204,6 +359,7 @@ function hit(s) {
   let best = null, bestD = 8;  // the nearest point within reach: points of different shapes can lie close
   for (const shape of shown())
     for (let k = 0; k < A(shape).length; k++) {
+      if (pinned(shape, k)) continue;  // hidden: a click there picks the point it is pinned to
       const q = toScreen(A(shape)[k].at), d = Math.hypot(q[0] - s[0], q[1] - s[1]);
       if (d <= bestD) { best = { kind: "anchor", shape, k }; bestD = d; }
     }
@@ -235,13 +391,16 @@ function split(shape, i, t) {  // de Casteljau: same shape, one more point
   const c0 = lerp(b0, b1, t), c1 = lerp(b1, b2, t), m = lerp(c0, c1, t);
   a[i % n].out = b0; a[(i + 1) % n].in = b2;
   a.splice(i + 1, 0, { at: m, in: c0, out: c1, mark: null, corner: false });
+  if (shape === "eye") eyeSplit(i, t);
   return i + 1;
 }
 
 function removeAnchor(shape, k) {
   const a = A(shape)[k];
   if (!a || a.mark) return false;
+  if (shapes[shape].closed && A(shape).length <= 3) return false;  // a closed outline keeps three points
   A(shape).splice(k, 1);
+  if (shape === "eye") eyeRemoved(k);
   return true;
 }
 
@@ -270,7 +429,7 @@ async function save() {
   saving = fetch("/drawing", { method: "POST", body: JSON.stringify(drawing) }).then(r => r.json());
   const res = await saving; saving = null;
   if (res.error) status(res.error, true);
-  else { vertices = res.vertices; pins = res.pins; applyPins(); status("saved"); draw(); }
+  else { vertices = res.vertices; pins = res.pins; ear = res.ear; applyPins(); status("saved"); draw(); }
   if (again) { again = false; save(); }
 }
 function status(text, error) { statusEl.textContent = text; statusEl.className = error ? "error" : ""; }
@@ -278,48 +437,162 @@ function status(text, error) { statusEl.textContent = text; statusEl.className =
 // --- mouse and keys ---------------------------------------------------------------------------
 const pos = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
 
+let addMode = false;  // a click on a curve adds a point there
+let multi = null;  // box selection: { shape, ks } (points of one curve)
+function multiOf(shape, k) { return multi && multi.shape === shape && multi.ks.includes(k); }
+function boxSelect(a, b, add) {  // the points of one curve inside the screen box: the selected curve's, or the one with most; add: keep those already selected
+  const lo = [Math.min(a[0], b[0]), Math.min(a[1], b[1])], hi = [Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+  const inBox = shape => A(shape).map((p, k) => k).filter(k => {
+    if (pinned(shape, k)) return false;
+    const q = toScreen(A(shape)[k].at);
+    return q[0] >= lo[0] && q[0] <= hi[0] && q[1] >= lo[1] && q[1] <= hi[1];
+  });
+  let best = null;
+  for (const shape of shown()) {
+    const ks = inBox(shape);
+    if (!ks.length) continue;
+    if (selected && selected.shape === shape) { best = { shape, ks }; break; }
+    if (!best || ks.length > best.ks.length) best = { shape, ks };
+  }
+  const had = add ? (multi ? multi : selected ? { shape: selected.shape, ks: [selected.k] } : null) : null;
+  if (had && best && had.shape === best.shape) best = { shape: best.shape, ks: [...new Set([...had.ks, ...best.ks])] };
+  else if (had && !best) best = had;
+  multi = best;
+  selected = best ? { shape: best.shape, k: best.ks[0] } : null;
+  status(best ? best.ks.length + " point" + (best.ks.length > 1 ? "s" : "") + " of the " + best.shape + " selected" : "no points in the box");
+}
+function toggleSelect(shape, k) {  // cmd/ctrl-click: add the point to the selection, or take it out
+  let ks = multi && multi.shape === shape ? [...multi.ks] : selected && selected.shape === shape ? [selected.k] : [];
+  ks = ks.includes(k) ? ks.filter(j => j !== k) : [...ks, k];
+  multi = ks.length ? { shape, ks } : null;
+  selected = ks.length ? { shape, k: ks[ks.length - 1] } : null;
+  earSel = null;
+  status(ks.length ? ks.length + " point" + (ks.length > 1 ? "s" : "") + " of the " + shape + " selected" : "nothing selected");
+}
+function removeMany() {  // the box-selected points that can go; true if any did
+  const ks = [...multi.ks].sort((x, y) => y - x);
+  let n = 0;
+  for (const k of ks) if (removeAnchor(multi.shape, k)) n++;
+  status(n ? n + " point" + (n > 1 ? "s" : "") + " removed from the " + multi.shape : "landmark points cannot be removed, and outlines keep three points", !n);
+  multi = null; selected = null;
+  return n > 0;
+}
 canvas.addEventListener("mousedown", e => {
   const s = pos(e), h = hit(s);
-  if (h) {
+  if (addMode && !h) {
+    const n = nearestOnCurve(s);
+    if (n && n.d < 10) {
+      remember(); earSel = null;
+      selected = { shape: n.shape, k: split(n.shape, n.i, n.t) };
+      status("point added to the " + n.shape); save(); draw(); return;
+    }
+  }
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && h && h.kind === "anchor") { toggleSelect(h.shape, h.k); draw(); return; }
+  if ((e.shiftKey || mod) && !h) {  // shift-drag on empty space: box select; with cmd/ctrl, add to the selection
+    drag = { kind: "box", start: s, cur: s, add: mod };
+    return;
+  }
+  if (h && h.kind === "anchor" && multiOf(h.shape, h.k)) {  // drag the box-selected points together
     remember();
-    if (h.kind === "anchor") selected = { shape: h.shape, k: h.k };
+    drag = { kind: "group", shape: h.shape, k: h.k, moved: false };
+    draw(); return;
+  }
+  multi = null;
+  if (h && (h.kind === "ear" || h.kind === "arm")) {
+    remember();
+    earSel = h.j; selected = null;
+    drag = { ...h, moved: false, prev: h.kind === "arm" ? armVector(h.j, s) : null };
+  } else if (h) {
+    remember();
+    earSel = null;
+    if (h.kind === "anchor") {
+      selected = { shape: h.shape, k: h.k };
+      const a = A(h.shape)[h.k];
+      status(h.shape + ": " + (a.mark ? a.mark + " (landmark)" : "point " + h.k) + " selected");
+    }
     drag = { ...h, moved: false };
   } else {
-    selected = null;
+    selected = null; earSel = null;
     drag = { kind: "pan", start: s, cam: { ...cams[view] } };
   }
   draw();
 });
+canvas.addEventListener("contextmenu", e => e.preventDefault());  // ctrl-click on a Mac selects, not a menu
 window.addEventListener("mousemove", e => {
   if (!drag) return;
   const s = pos(e);
   if (drag.kind === "pan") {
     cams[view].x = drag.cam.x + s[0] - drag.start[0];
     cams[view].y = drag.cam.y + s[1] - drag.start[1];
+  } else if (drag.kind === "box") {
+    drag.cur = s;
+  } else if (drag.kind === "group") {  // every selected point by the grabbed one's move
+    const a0 = A(drag.shape)[drag.k], p = fromScreen(s, a0.at);
+    const d = p.map((v, i) => v - a0.at[i]);
+    if (kept(drag.shape) >= 0) d[kept(drag.shape)] = 0;
+    const ends = shapes[drag.shape].on_eye ? [0, A(drag.shape).length - 1] : [];
+    for (const k of multi.ks) {
+      if (pinned(drag.shape, k) || ends.includes(k)) continue;  // these stay where they are tied
+      moveAnchor(drag.shape, k, A(drag.shape)[k].at.map((v, i) => v + d[i]));
+    }
+    drag.moved = true;
+  } else if (drag.kind === "ear") {  // move: in the side view in depth only, like the shapes
+    const old = earAt(drag.j), p = fromScreen(s, old);
+    if (kept("ear") >= 0) p[kept("ear")] = old[kept("ear")];
+    H(drag.j).offset = p.map((v, i) => v - ear.base[drag.j][i]);
+    drag.moved = true;
+  } else if (drag.kind === "arm") {  // turn about the view's axis by the arm's swing; scale by its length
+    const cur = armVector(drag.j, s), prev = drag.prev;
+    const lp = Math.hypot(...prev), lc = Math.hypot(...cur);
+    if (lp > 1e-4 && lc > 1e-4) {
+      const ax = [prev[1] * cur[2] - prev[2] * cur[1], prev[2] * cur[0] - prev[0] * cur[2], prev[0] * cur[1] - prev[1] * cur[0]];
+      const ang = Math.atan2(Math.hypot(...ax), prev[0] * cur[0] + prev[1] * cur[1] + prev[2] * cur[2]);
+      H(drag.j).rot = matMul(rotation(ax, ang), H(drag.j).rot);
+      H(drag.j).scale = Math.min(4, Math.max(0.25, H(drag.j).scale * lc / lp));
+      drag.prev = cur; drag.moved = true;
+    }
   } else {
     const a = A(drag.shape)[drag.k];
-    if (drag.kind === "anchor" && pinned(drag.shape, drag.k)) { status("this point is on the profile: move it there", true); return; }
-    if (drag.kind === "anchor") moveAnchor(drag.shape, drag.k, fromScreen(s, a.at));
-    else moveHandle(drag.shape, drag.k, drag.key, fromScreen(s, a[drag.key]));
+    if (drag.kind === "anchor" && pinned(drag.shape, drag.k)) { status("this point is pinned to another shape: move it there", true); return; }
+    const ends = shapes[drag.shape].on_eye ? [0, A(drag.shape).length - 1] : [];
+    if (drag.kind === "anchor" && ends.includes(drag.k)) {  // the lash's ends slide along the eye
+      drawing[drag.shape]["on eye"][drag.k === 0 ? 0 : 1] = nearestOnEye(s);
+      applyLashEnds(); drag.moved = true; draw(); return;
+    }
+    const old = drag.kind === "anchor" ? a.at : a[drag.key];
+    const p = fromScreen(s, old);
+    // Shapes drawn in the front view too take their height from there: the side view moves them in depth only.
+    if (kept(drag.shape) >= 0) p[kept(drag.shape)] = old[kept(drag.shape)];
+    if (drag.kind === "anchor") moveAnchor(drag.shape, drag.k, p);
+    else moveHandle(drag.shape, drag.k, drag.key, p);
     drag.moved = true;
   }
   draw();
 });
 window.addEventListener("mouseup", () => {
+  if (drag && drag.kind === "box") { boxSelect(drag.start, drag.cur, drag.add); drag = null; draw(); return; }
   if (drag && drag.kind !== "pan") {
     if (drag.moved) save(); else undoStack.pop();  // a click, not an edit
   }
   drag = null;
 });
+function armVector(j, s) {  // from the handle to the mouse, in the view's plane
+  const c = earAt(j), p = fromScreen(s, c);
+  return p.map((v, i) => v - c[i]);
+}
 canvas.addEventListener("dblclick", e => {
   const s = pos(e), h = hit(s);
-  if (h && h.kind === "anchor") {
-    const a = A(h.shape)[h.k];
-    if (!a.in || !a.out) return;  // the ends of an open curve have one handle
+  if (h && (h.kind === "ear" || h.kind === "arm")) {
     remember();
-    a.corner = !a.corner;
-    if (!a.corner) moveHandle(h.shape, h.k, "out", a.out);  // line the handles up again
-    save(); draw(); return;
+    Object.assign(H(h.j), { offset: [0, 0, 0], rot: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], scale: 1 });
+    status("ear handle " + ear.names[h.j] + " reset"); save(); draw(); return;
+  }
+  if (h && h.kind === "anchor") {  // double-click a point: remove it
+    remember();
+    if (removeAnchor(h.shape, h.k)) { status("point removed from the " + h.shape); selected = null; save(); draw(); }
+    else { undoStack.pop(); status("landmark points cannot be removed, and outlines keep three points", true); }
+    return;
   }
   const n = nearestOnCurve(s);
   if (n && n.d < 10) { remember(); selected = { shape: n.shape, k: split(n.shape, n.i, n.t) }; save(); draw(); }
@@ -335,30 +608,64 @@ canvas.addEventListener("wheel", e => {
 window.addEventListener("keydown", e => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
-  if ((e.key === "Delete" || e.key === "Backspace") && selected) {
+  if ((e.key === "Delete" || e.key === "Backspace") && multi && multi.ks.length > 1) {
+    remember();
+    if (removeMany()) { save(); draw(); } else undoStack.pop();
+    return;
+  }
+  if ((e.key === "Delete" || e.key === "Backspace") && selected && earSel === null) {
     remember();
     if (removeAnchor(selected.shape, selected.k)) { selected = null; save(); draw(); }
-    else { undoStack.pop(); status("landmark points cannot be removed", true); }
+    else { undoStack.pop(); status("landmark points cannot be removed, and outlines keep three points", true); }
   }
 });
-function undo() { if (!undoStack.length) return; redoStack.push(copy(drawing)); drawing = undoStack.pop(); selected = null; save(); draw(); }
-function redo() { if (!redoStack.length) return; undoStack.push(copy(drawing)); drawing = redoStack.pop(); selected = null; save(); draw(); }
+function undo() { if (!undoStack.length) return; redoStack.push(copy(drawing)); drawing = undoStack.pop(); selected = null; multi = null; save(); draw(); }
+function redo() { if (!redoStack.length) return; undoStack.push(copy(drawing)); drawing = redoStack.pop(); selected = null; multi = null; save(); draw(); }
 function setView(v) {
   view = v;
-  document.getElementById("tab-side").className = v === "side" ? "on" : "";
-  document.getElementById("tab-front").className = v === "front" ? "on" : "";
+  for (const w of VIEWS) document.getElementById("tab-" + w).className = v === w ? "on" : "";
   if (selected && !shapes[selected.shape].views.includes(v)) selected = null;
-  draw();
+  multi = null;
+  curvesPanel(); draw();
 }
-document.getElementById("tab-side").onclick = () => setView("side");
-document.getElementById("tab-front").onclick = () => setView("front");
+for (const w of VIEWS) document.getElementById("tab-" + w).onclick = () => setView(w);
 document.getElementById("undo").onclick = undo;
+document.getElementById("addmode").onclick = () => {
+  addMode = !addMode;
+  document.getElementById("addmode").className = addMode ? "on" : "";
+  status(addMode ? "click a curve to add a point there" : "");
+};
+document.getElementById("delpt").onclick = () => {
+  if (multi && multi.ks.length > 1) { remember(); if (removeMany()) { save(); draw(); } else undoStack.pop(); return; }
+  if (!selected) { status("select a point first", true); return; }
+  remember();
+  if (removeAnchor(selected.shape, selected.k)) { status("point removed from the " + selected.shape); selected = null; save(); draw(); }
+  else { undoStack.pop(); status("landmark points cannot be removed, and outlines keep three points", true); }
+};
+document.getElementById("corner").onclick = () => {  // the selected point: a corner, or smooth
+  if (!selected) { status("select a point first", true); return; }
+  const a = A(selected.shape)[selected.k];
+  if (!a.in || !a.out) { status("the ends of an open curve have one handle", true); return; }
+  remember();
+  a.corner = !a.corner;
+  if (!a.corner) moveHandle(selected.shape, selected.k, "out", a.out);  // line the handles up again
+  status(selected.shape + " point is now " + (a.corner ? "a corner" : "smooth")); save(); draw();
+};
+document.getElementById("resetshape").onclick = async () => {
+  if (!selected) { status("select a point of the shape to reset", true); return; }
+  const shape = selected.shape;
+  remember();
+  const res = await fetch("/reset-shape", { method: "POST", body: JSON.stringify({ shape, drawing }) }).then(r => r.json());
+  if (res.error) { undoStack.pop(); status(res.error, true); return; }
+  drawing = res.drawing; vertices = res.vertices; pins = res.pins; ear = res.ear; applyPins(); selected = null;
+  status("the " + shape + " is back to its default points"); draw();
+};
 document.getElementById("redo").onclick = redo;
 document.getElementById("reset").onclick = async () => {
-  if (!confirm("Replace the whole drawing (profile, eye, jaw, nose, lips and mouth) with the fit to the reference?")) return;
+  if (!confirm("Replace the whole drawing (every shape) with its default?")) return;
   remember();
   const res = await fetch("/reset", { method: "POST" }).then(r => r.json());
-  drawing = res.drawing; vertices = res.vertices; pins = res.pins; applyPins(); selected = null;
+  drawing = res.drawing; vertices = res.vertices; pins = res.pins; ear = res.ear; applyPins(); selected = null; earSel = null;
   status("reset to the reference"); draw();
 };
 document.getElementById("showref").onchange = draw;
@@ -368,11 +675,12 @@ window.addEventListener("resize", resize);
 // --- start ---------------------------------------------------------------------------------
 (async () => {
   const res = await fetch("/drawing").then(r => r.json());
-  frames = res.frames; shapes = res.shapes; reference = res.reference; vertices = res.vertices; drawing = res.drawing;
-  pins = res.pins; applyPins();
-  let waiting = 2;
-  for (const v of ["side", "front"]) {
-    pictures[v].onload = () => { if (--waiting === 0) { resize(); fit("side"); fit("front"); draw(); status("ready"); } };
+  frames = res.frames; shapes = res.shapes; COLOURS = res.colours; reference = res.reference; vertices = res.vertices; drawing = res.drawing;
+  pins = res.pins; ear = res.ear; applyPins(); curvesPanel();
+  document.getElementById("curves-title").onclick = () => document.getElementById("curves").classList.toggle("closed");
+  let waiting = VIEWS.length;
+  for (const v of VIEWS) {
+    pictures[v].onload = () => { if (--waiting === 0) { resize(); VIEWS.forEach(fit); draw(); status("ready"); } };
     pictures[v].src = "/" + v + ".png";
   }
 })();
